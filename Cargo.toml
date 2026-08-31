@@ -1,22 +1,28 @@
-[package]
-name = "bevy-physics"
+[workspace]
+resolver = "2"
+members = [
+    "client",
+    "common",
+    "server",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
 
-[[bin]]
-name = "main"
-default = true
-path = "src/main.rs"
+[workspace.dependencies]
+bevy = { version = "0.19", features = ["jpeg"] }
+bevy_rapier3d = "0.36"
+serde = { version = "1", features = ["derive"] }
+bincode = "1"
+tokio = { version = "1", features = ["full"] }
+quinn = "0.11"
 
-# [[bin]]
-# name = "test"
-# path = "src/test.rs"
-
-[dependencies]
-bevy = { version = "0.12", features = ["jpeg"] }
-bevy_xpbd_3d = { version = "0.3", features = ["async-collider"] }
-bevy_mod_raycast = "0.16.0"
-
+[patch.crates-io]
+# Upstream `rapier3d-0.35.0-glamx0.2` calls `wide::f32x4::transpose`, which does
+# not exist in the `wide 0.7` line it depends on. This vendored copy replaces
+# that one call with the bit-exact manual transpose already used on the f64 path.
+rapier3d = { path = "vendor/rapier3d" }
 
 [profile.dev.package."*"]
 opt-level = 3

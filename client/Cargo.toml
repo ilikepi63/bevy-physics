@@ -1,0 +1,13 @@
+[package]
+name = "bevy-physics-client"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "main"
+path = "src/main.rs"
+
+[dependencies]
+bevy.workspace = true
+bevy_rapier3d.workspace = true
+bevy-physics-common = { path = "../common" }

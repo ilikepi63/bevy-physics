@@ -1,0 +1,11 @@
+[package]
+name = "bevy-physics-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+tokio.workspace = true
+quinn.workspace = true
+serde.workspace = true
+bincode.workspace = true
+bevy-physics-common = { path = "../common" }
