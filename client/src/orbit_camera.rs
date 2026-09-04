@@ -165,6 +165,11 @@ impl OrbitCameraPlugin {
     }
 }
 
+/// How far above the player's origin the camera pivots and aims. The player
+/// transform sits near the feet, so raising the target to roughly head height
+/// gives an over-the-shoulder view aimed slightly above the character.
+const TARGET_HEIGHT: f32 = 1.8;
+
 pub fn movement(
     mut query: Query<(&OrbitCamera, &mut Transform), (With<Camera>, Without<Player>)>,
     character_controllers: Query<&Transform, With<Player>>,
@@ -177,7 +182,7 @@ pub fn movement(
                 center.translation
             } else {
                 camera.center
-            };
+            } + Vec3::Y * TARGET_HEIGHT;
             transform.translation = (rot * Vec3::Y) * camera.distance + center;
             transform.look_at(center, Vec3::Y);
         }

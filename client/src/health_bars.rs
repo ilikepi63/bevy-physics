@@ -100,18 +100,16 @@ fn update_healthbars(
             Entity,
             &mut Text,
             &mut Node,
-            &mut Transform,
             &HealthBarAttach,
             &mut Visibility,
         ),
         Without<HealthBar>,
     >,
-    asset_server: Res<AssetServer>,
     entites: Query<(&Health, &Transform, &HealthBar)>,
     camera_q: Query<(&Camera, &GlobalTransform), With<PrimaryCamera>>,
     orbit_camera: Query<&OrbitCamera>,
 ) {
-    for (_hb_entity, mut hb_text, mut hb_style, _hb_transform, hb_attach, mut hb_visibility) in
+    for (_hb_entity, mut hb_text, mut hb_style, hb_attach, mut hb_visibility) in
         healthbars.iter_mut()
     {
         if let Ok((e_health, e_transform, e_bar)) = entites.get(hb_attach.attached_to) {
@@ -155,7 +153,7 @@ fn spawn_health_bar_children(
                 text: Text::new(format!("{current}/{max}")),
                 text_font: TextFont {
                     font: asset_server.load("Rosela.ttf").into(),
-                    font_size: FontSize::Px(100.0),
+                    font_size: FontSize::Px(18.0),
                     ..default()
                 },
                 text_color: TextColor(Color::srgb(1.0, 1.0, 1.0)),

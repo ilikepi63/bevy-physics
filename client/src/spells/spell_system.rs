@@ -44,6 +44,7 @@ pub fn spell_init_system(
 pub fn spell_system(
     mut cast_spell_fire_events: MessageReader<CastSpellFire>,
     character_query: Query<&Transform, With<Player>>,
+    camera_query: Query<&Transform, (With<Camera3d>, Without<Player>)>,
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -63,7 +64,13 @@ pub fn spell_system(
         match event.id.as_str() {
             "s" => {
                 let character = character_query.single().unwrap();
-                cast_spell(character, &mut commands, &mut meshes, &mut materials)
+                // Fire toward where the camera is aiming (includes pitch), so the
+                // projectile follows the crosshair rather than the flat facing.
+                let aim = camera_query
+                    .single()
+                    .map(|cam| *cam.forward())
+                    .unwrap_or_else(|_| *character.forward());
+                cast_spell(character, aim, &mut commands, &mut meshes, &mut materials)
             }
             "a" => {
                 let character = character_query.single().unwrap();
@@ -76,17 +83,24 @@ pub fn spell_system(
 
 fn cast_spell(
     character: &Transform,
+    aim: Vec3,
     commands: &mut Commands,
     meshes: &mut ResMut<Assets<Mesh>>,
     materials: &mut ResMut<Assets<StandardMaterial>>,
 ) {
-    let _direction = character.forward();
+    // Aim toward the camera target; fall back to the character's facing if the
+    // aim vector is degenerate.
+    let direction = aim.normalize_or(*character.forward());
+
+    // Spawn from roughly chest height so the shot originates near the crosshair
+    // rather than at the feet.
+    let spawn = character.translation + Vec3::Y * 1.2;
 
     commands
         .spawn((
             Mesh3d(meshes.add(Sphere::new(0.2).mesh().ico(18).unwrap())),
             MeshMaterial3d(materials.add(Color::srgb(0.0, 0.0, 0.0))),
-            Transform::from_translation(character.translation),
+            Transform::from_translation(spawn),
             Lifetime {
                 timer: Timer::from_seconds(1.0, TimerMode::Once),
             },
@@ -95,7 +109,7 @@ fn cast_spell(
             Projectile {
                 despawn_after_hit: true,
                 speed: 1.0,
-                direction: *character.forward()
+                direction,
             },
         ));
 }
