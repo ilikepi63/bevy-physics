@@ -5,8 +5,7 @@ use std::time::Duration;
 use auras::AurasPlugin;
 use bevy::app::{Startup, Update};
 use bevy::prelude::{
-    default, App, ButtonInput, Color, Commands, Component, DirectionalLight, KeyCode, MessageWriter,
-    MouseButton, Query, Res, Resource, Transform, Vec3, With,
+    App, ButtonInput, Component, KeyCode, MessageWriter, MouseButton, Query, Res, Resource, With,
 };
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, Window};
 use bevy::DefaultPlugins;
@@ -18,13 +17,14 @@ use fps_measure::{setup_fps_counter, fps_text_update_system};
 use health::health_system;
 use health_bars::HealthBarPlugin;
 use lifetime::LifetimePlugin;
-use map::setup_map;
+use map::WorldPlugin;
 use projectile::ProjectilePlugin;
 use spells::{CastSpellInit, SpellsPlugin};
 use ui::UIPlugin;
 use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
 
 pub mod character_controller;
+mod character_model;
 mod aoe;
 mod auras;
 mod controller;
@@ -85,9 +85,10 @@ fn main() {
             SpellsPlugin,
             aoe::AoeTargetingPlugin,
         ))
+        .add_plugins((WorldPlugin, server::NetworkClientPlugin))
         .add_systems(
             Startup,
-            (setup_map, setup_graphics, create_character_controller, setup_fps_counter),
+            (create_character_controller, setup_fps_counter),
         )
         .add_systems(
             Update,
@@ -101,19 +102,6 @@ fn main() {
             ),
         )
         .run();
-}
-
-fn setup_graphics(mut commands: Commands) {
-    // A directional light so the scene is lit. Ambient light is now a per-camera
-    // component (attached where the camera is spawned).
-    commands.spawn((
-        DirectionalLight {
-            illuminance: 10_000.0,
-            shadow_maps_enabled: true,
-            ..default()
-        },
-        Transform::from_xyz(4.0, 8.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
 }
 
 #[derive(Resource, Default)]

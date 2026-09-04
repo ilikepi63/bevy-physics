@@ -166,7 +166,7 @@ impl OrbitCameraPlugin {
 }
 
 pub fn movement(
-    mut query: Query<(&OrbitCamera, &mut Transform), With<Camera>>,
+    mut query: Query<(&OrbitCamera, &mut Transform), (With<Camera>, Without<Player>)>,
     character_controllers: Query<&Transform, With<Player>>,
 ) {
     for (camera, mut transform) in query.iter_mut() {

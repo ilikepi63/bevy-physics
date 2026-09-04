@@ -14,21 +14,31 @@ pub fn spawner(
 ) {
     if enemies.is_empty() {
         for i in 1..=3 {
-            let transform = Transform::from_xyz(-20.0 * i as f32, 1.5, 15.0).looking_at(
-                Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+            let x = -20.0 * i as f32;
+            let z = 15.0;
+            let y = crate::map::terrain_height(x, z) + 1.2;
+            let transform = Transform::from_xyz(x, y, z).looking_at(
+                Vec3 { x: 0.0, y, z: 0.0 },
                 Vec3::Y,
             );
 
-            commands.spawn((
-                Mesh3d(meshes.add(Capsule3d::new(0.4, 1.0))),
-                MeshMaterial3d(materials.add(Color::srgb(1.0, 0.0, 0.0))),
-                transform,
-                Health { current: 150, max: 150 },
-                Enemy,
-                HitBox { radius: 1, height: 1 },
-                RigidBody::KinematicPositionBased,
-                Collider::capsule_y(0.5, 0.4),
-            ));
+            let enemy = commands
+                .spawn((
+                    transform,
+                    Health { current: 150, max: 150 },
+                    Enemy,
+                    HitBox { radius: 1, height: 1 },
+                    RigidBody::KinematicPositionBased,
+                    Collider::capsule_y(0.5, 0.4),
+                ))
+                .id();
+            crate::character_model::spawn_humanoid(
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                enemy,
+                &crate::character_model::HumanStyle::bandit(),
+            );
         }
     }
 }

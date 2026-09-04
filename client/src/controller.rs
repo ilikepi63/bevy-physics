@@ -12,13 +12,14 @@ impl Plugin for CharacterControllerPlugin {
                 (
                     keyboard_input,
                     gamepad_input,
-                    update_grounded,
-                    apply_gravity,
+                    debug_autowalk,
                     movement,
-                    apply_movement_damping,
+                    apply_controller_translation,
                 )
                     .chain(),
-            );
+            )
+            .add_systems(PostUpdate, terrain_vertical)
+            .add_systems(Update, debug_log_position);
     }
 }
 
@@ -46,6 +47,17 @@ pub struct JumpImpulse(f32);
 #[derive(Component)]
 pub struct ControllerGravity(pub Vec3);
 
+/// Vertical velocity owned exclusively by [`terrain_vertical`].
+///
+/// This is deliberately *separate* from the `Velocity` component: Rapier's
+/// `writeback_rigid_bodies` overwrites `Velocity` every physics step with the
+/// kinematic body's position-derived velocity. When the character is snapped up
+/// a slope, that writeback injects a positive `linear.y`, which the analytic
+/// integrator would then treat as an upward launch — sending the capsule flying
+/// into the sky. Keeping our own vertical velocity here isolates it from Rapier.
+#[derive(Component, Default)]
+pub struct VerticalVelocity(pub f32);
+
 #[derive(Component)]
 pub struct MaxSlopeAngle(f32);
 
@@ -57,8 +69,8 @@ pub struct CharacterControllerBundle {
     gravity: ControllerGravity,
     movement: MovementBundle,
     velocity: Velocity,
-    damping: Damping,
-    gravity_scale: GravityScale,
+    vertical_velocity: VerticalVelocity,
+    kinematic: KinematicCharacterController,
     active_collision_types: ActiveCollisionTypes,
     active_events: ActiveEvents,
 }
@@ -102,8 +114,20 @@ impl CharacterControllerBundle {
             gravity: ControllerGravity(gravity),
             movement: MovementBundle::default(),
             velocity: Velocity::default(),
-            damping: Damping { linear_damping: 0.0, angular_damping: 0.0 },
-            gravity_scale: GravityScale(1.0),
+            vertical_velocity: VerticalVelocity::default(),
+            kinematic: KinematicCharacterController {
+                up: Vec3::Y,
+                offset: CharacterLength::Absolute(0.05),
+                slide: true,
+                // NOTE: autostep is deliberately disabled — on a terrain trimesh it
+                // can pop the capsule violently upward at triangle seams. Snapping
+                // keeps the character glued to slopes on the way down.
+                autostep: None,
+                snap_to_ground: Some(CharacterLength::Absolute(0.5)),
+                max_slope_climb_angle: 50.0_f32.to_radians(),
+                min_slope_slide_angle: 30.0_f32.to_radians(),
+                ..default()
+            },
             active_collision_types: ActiveCollisionTypes::default() | ActiveCollisionTypes::KINEMATIC_STATIC,
             active_events: ActiveEvents::COLLISION_EVENTS,
         }
@@ -167,30 +191,83 @@ fn gamepad_input(
     }
 }
 
-fn update_grounded(
-    mut commands: Commands,
-    query: Query<(Entity, &Transform), With<CharacterController>>,
-    rapier_context: ReadRapierContext,
+/// Set the horizontal velocity directly from input (framerate-independent) and
+/// trigger jumps. Idle input produces zero horizontal velocity. The vertical
+/// axis (`linear.y`) is owned by [`terrain_vertical`].
+fn movement(
+    mut movement_event_reader: MessageReader<MovementAction>,
+    move_res: Res<crate::MovementResource>,
+    mut controllers: Query<(&JumpImpulse, &mut Velocity, &mut VerticalVelocity, Has<Grounded>)>,
 ) {
-    let Ok(context) = rapier_context.single() else {
-        return;
-    };
+    let mut desired = Vec2::ZERO;
+    let mut jump = false;
+    for event in movement_event_reader.read() {
+        match event {
+            MovementAction::Move(direction) => desired += *direction,
+            MovementAction::Jump => jump = true,
+        }
+    }
+    desired = desired.clamp_length_max(1.0);
 
-    for (entity, transform) in &query {
-        // Cast a short ray straight down from the character's origin. If it hits
-        // any collider (other than itself) within reach, we consider it grounded.
-        let filter = QueryFilter::default().exclude_collider(entity);
-        let is_grounded = context
-            .cast_ray(
-                transform.translation,
-                Vec3::NEG_Y,
-                1.2,
-                true,
-                filter,
-            )
-            .is_some();
+    for (jump_impulse, mut velocity, mut vertical_velocity, is_grounded) in &mut controllers {
+        velocity.linear.x = desired.x * move_res.speed;
+        velocity.linear.z = desired.y * move_res.speed;
+        if jump && is_grounded {
+            vertical_velocity.0 = jump_impulse.0;
+        }
+    }
+}
 
-        if is_grounded {
+/// Feed only the *horizontal* velocity to the kinematic character controller so
+/// it resolves collisions with props and walls (trees, buildings, rocks). The
+/// vertical axis is handled analytically in [`terrain_vertical`] — driving Y off
+/// the terrain height field avoids the capsule launching off steep trimesh
+/// faces (e.g. the river banks), which is a well-known failure mode of
+/// collide-and-slide controllers on triangle meshes.
+fn apply_controller_translation(
+    time: Res<Time>,
+    mut controllers: Query<(&mut KinematicCharacterController, &Velocity)>,
+) {
+    let dt = time.delta_secs();
+    for (mut controller, velocity) in &mut controllers {
+        controller.translation = Some(Vec3::new(velocity.linear.x * dt, 0.0, velocity.linear.z * dt));
+    }
+}
+
+/// Analytic vertical resolution against the Elwynn terrain height field.
+///
+/// Runs after physics (in `PostUpdate`) so it has the controller's resolved
+/// horizontal position. Keeps the character glued to the ground on slopes,
+/// applies gravity while airborne and lets jumps arc naturally.
+fn terrain_vertical(
+    time: Res<Time>,
+    mut commands: Commands,
+    mut query: Query<(Entity, &mut Transform, &mut VerticalVelocity, &ControllerGravity), With<CharacterController>>,
+) {
+    let dt = time.delta_secs();
+    // Half the capsule height (0.5) + radius (0.4) so the feet rest on the ground.
+    const FEET_OFFSET: f32 = 0.9;
+
+    for (entity, mut transform, mut vertical_velocity, gravity) in &mut query {
+        let ground = crate::map::terrain_height(transform.translation.x, transform.translation.z)
+            + FEET_OFFSET;
+
+        // Rising from a jump, or floating above the surface → integrate gravity.
+        if vertical_velocity.0 > 0.0 || transform.translation.y > ground + 0.05 {
+            vertical_velocity.0 += gravity.0.y * dt;
+            transform.translation.y += vertical_velocity.0 * dt;
+            if transform.translation.y <= ground {
+                transform.translation.y = ground;
+                vertical_velocity.0 = 0.0;
+            }
+        } else {
+            // Grounded: snap to the surface (handles walking up/down hills).
+            transform.translation.y = ground;
+            vertical_velocity.0 = 0.0;
+        }
+
+        let grounded = transform.translation.y <= ground + 0.05;
+        if grounded {
             commands.entity(entity).insert(Grounded);
         } else {
             commands.entity(entity).remove::<Grounded>();
@@ -198,51 +275,29 @@ fn update_grounded(
     }
 }
 
-fn movement(
-    time: Res<Time>,
-    mut movement_event_reader: MessageReader<MovementAction>,
-    mut controllers: Query<(
-        &MovementAcceleration,
-        &JumpImpulse,
-        &mut Velocity,
-        Has<Grounded>,
-    )>,
-) {
-    let delta_time = time.delta_secs();
+// --- temporary verification helpers (gated by env vars) ---
+fn debug_autowalk(mut writer: MessageWriter<MovementAction>) {
+    if std::env::var("BEVYMMO_AUTOWALK").is_ok() {
+        writer.write(MovementAction::Move(Vec2::new(1.0, 0.0)));
+    }
+}
 
-    for event in movement_event_reader.read() {
-        for (movement_acceleration, jump_impulse, mut velocity, is_grounded) in
-            &mut controllers
-        {
-            match event {
-                MovementAction::Move(direction) => {
-                    velocity.linear.x += direction.x * movement_acceleration.0 * delta_time;
-                    velocity.linear.z += direction.y * movement_acceleration.0 * delta_time;
-                }
-                MovementAction::Jump => {
-                    if is_grounded {
-                        velocity.linear.y = jump_impulse.0;
-                    }
-                }
-            }
+fn debug_log_position(
+    time: Res<Time>,
+    mut acc: Local<f32>,
+    query: Query<&Transform, With<crate::character_controller::Player>>,
+) {
+    if std::env::var("BEVYMMO_AUTOWALK").is_err() {
+        return;
+    }
+    *acc += time.delta_secs();
+    if *acc >= 0.5 {
+        *acc = 0.0;
+        if let Ok(t) = query.single() {
+            info!(
+                "PLAYERPOS {:.2} {:.2} {:.2}",
+                t.translation.x, t.translation.y, t.translation.z
+            );
         }
-    }
-}
-
-fn apply_gravity(
-    time: Res<Time>,
-    mut controllers: Query<(&ControllerGravity, &mut Velocity)>,
-) {
-    let delta_time = time.delta_secs();
-
-    for (gravity, mut velocity) in &mut controllers {
-        velocity.linear += gravity.0 * delta_time;
-    }
-}
-
-fn apply_movement_damping(mut query: Query<(&MovementDampingFactor, &mut Velocity)>) {
-    for (damping_factor, mut velocity) in &mut query {
-        velocity.linear.x *= damping_factor.0;
-        velocity.linear.z *= damping_factor.0;
     }
 }

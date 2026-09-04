@@ -3,9 +3,15 @@ name = "bevy-physics-server"
 version.workspace = true
 edition.workspace = true
 
+[lib]
+name = "bevy_physics_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "server"
+path = "src/main.rs"
+
 [dependencies]
-tokio.workspace = true
-quinn.workspace = true
 serde.workspace = true
 bincode.workspace = true
 bevy-physics-common = { path = "../common" }
