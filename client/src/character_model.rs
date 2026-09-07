@@ -36,6 +36,20 @@ impl HumanStyle {
         }
     }
 
+    /// A hulking ogre boss: sickly green hide, filthy brown rags, iron scraps.
+    pub fn ogre() -> Self {
+        Self {
+            skin: Color::srgb(0.42, 0.55, 0.30),
+            hair: Color::srgb(0.14, 0.11, 0.06),
+            tunic: Color::srgb(0.34, 0.26, 0.16),
+            tabard: Color::srgb(0.30, 0.23, 0.14),
+            tabard_trim: Color::srgb(0.45, 0.32, 0.12),
+            pants: Color::srgb(0.24, 0.18, 0.11),
+            boots: Color::srgb(0.15, 0.11, 0.07),
+            metal: Color::srgb(0.35, 0.36, 0.38),
+        }
+    }
+
     /// A hostile Defias-style bandit: red bandana and dark leathers.
     pub fn bandit() -> Self {
         Self {

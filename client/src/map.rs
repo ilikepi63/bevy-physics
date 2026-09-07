@@ -9,6 +9,7 @@
 //! identical on every run without pulling in an RNG crate.
 
 use bevy::asset::RenderAssetUsages;
+use bevy::camera::visibility::VisibilityRange;
 use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use bevy::render::mesh::Indices;
@@ -321,6 +322,18 @@ impl Palette {
 // ---------------------------------------------------------------------------
 
 /// A tall stylised pine: a trunk with three stacked foliage cones.
+/// Distance-based culling for scattered props: fully visible up close, crossfading
+/// out between 280–330 m — just inside the fog wall (fog ends at 340 m) so the pop
+/// is hidden. This stops distant trees/rocks from being submitted to the GPU at
+/// all, which matters most for the mobile build.
+fn prop_lod() -> VisibilityRange {
+    VisibilityRange {
+        start_margin: 0.0..0.0,
+        end_margin: 280.0..330.0,
+        use_aabb: false,
+    }
+}
+
 fn spawn_pine(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -338,6 +351,7 @@ fn spawn_pine(
         Transform::from_translation(base + Vec3::Y * (trunk_h * 0.5)),
         Collider::cylinder(trunk_h * 0.5, 0.35 * scale),
         RigidBody::Fixed,
+        prop_lod(),
     ));
 
     let layers = [
@@ -350,6 +364,7 @@ fn spawn_pine(
             Mesh3d(meshes.add(Cone { radius: r, height: h })),
             MeshMaterial3d(foliage.clone()),
             Transform::from_translation(base + Vec3::Y * y),
+            prop_lod(),
         ));
     }
 }
@@ -369,6 +384,7 @@ fn spawn_oak(
         Transform::from_translation(base + Vec3::Y * (trunk_h * 0.5)),
         Collider::cylinder(trunk_h * 0.5, 0.4 * scale),
         RigidBody::Fixed,
+        prop_lod(),
     ));
 
     let crown = base + Vec3::Y * (trunk_h + 1.1 * scale);
@@ -383,6 +399,7 @@ fn spawn_oak(
             Mesh3d(meshes.add(Sphere::new(r))),
             MeshMaterial3d(pal.oak.clone()),
             Transform::from_translation(crown + off).with_scale(Vec3::new(1.0, 0.85, 1.0)),
+            prop_lod(),
         ));
     }
 }
@@ -402,6 +419,7 @@ fn spawn_rock(
             .with_scale(Vec3::new(1.0, 0.7, 0.9)),
         Collider::ball(r * 0.7),
         RigidBody::Fixed,
+        prop_lod(),
     ));
 }
 

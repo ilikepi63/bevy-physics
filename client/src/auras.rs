@@ -1,159 +1,271 @@
-// Auras can either:
-// Impair movement
-// DoT/HoT
-// Increase damage done/taken
+//! Buff / debuff (aura) system.
+//!
+//! An [`Aura`] is a timed effect attached to an entity via the [`Auras`]
+//! component. Auras cover periodic effects (damage/heal over time) and stat
+//! modifiers (movement speed, incoming-damage multiplier). Each aura has its own
+//! duration and stacks *by id* (re-applying refreshes the duration).
+//!
+//! Integration points elsewhere in the codebase read the aggregate modifiers:
+//!   * `controller::movement` and `enemy::enemy_ai` scale speed by
+//!     [`Auras::speed_multiplier`].
+//!   * `projectile`, `spells` and `enemy` scale incoming damage by
+//!     [`Auras::incoming_damage_multiplier`].
 
 use bevy::prelude::*;
 
 use crate::{
+    character_controller::Player,
     damage::{apply_damage, apply_health},
     health::Health,
 };
 
-pub enum Aura {
-    // MovementEffect,
-    // OvertimeEffect,
-    // DamageChange,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AuraKind {
+    /// `magnitude` = damage per tick.
+    DamageOverTime,
+    /// `magnitude` = healing per tick.
+    HealOverTime,
+    /// `magnitude` = speed multiplier (< 1 slows).
+    Slow,
+    /// `magnitude` = speed multiplier (> 1 hastens).
+    Haste,
+    /// `magnitude` = incoming-damage multiplier (> 1 = more damage taken).
+    Vulnerability,
 }
 
-/// OVERTIME
-
-#[derive(Component)]
-pub struct OvertimeComponent {
-    pub applied: Vec<Overtime>,
+/// A single active effect.
+#[derive(Clone)]
+pub struct Aura {
+    pub id: &'static str,
+    /// Short text shown on the HUD icon.
+    pub label: &'static str,
+    pub kind: AuraKind,
+    pub magnitude: f32,
+    /// Buff (true) vs debuff (false) — drives icon colour.
+    pub beneficial: bool,
+    /// Total lifetime; when finished the aura is dropped.
+    pub duration: Timer,
+    /// Periodic trigger for DoT/HoT (None for pure stat modifiers).
+    pub tick: Option<Timer>,
 }
 
-pub struct Overtime {
-    pub damage_healing_flag: bool, // true -> healing, false -> damage
-    pub amount: u32,
-    pub every: u32,
-    pub time_unit: OvertimeUnit,
-    pub timer: Timer,
-    pub count: u32,
-}
-
-impl Overtime {
-    pub fn damage_per_second(amount: u32, count: u32) -> Self {
-        Overtime {
-            amount,
-            damage_healing_flag: false,
-            every: 1,
-            time_unit: OvertimeUnit::Second,
-            timer: Timer::from_seconds(1.0, TimerMode::Repeating),
-            count,
+impl Aura {
+    fn periodic(id: &'static str, label: &'static str, kind: AuraKind, per_tick: f32, secs: f32, beneficial: bool) -> Self {
+        Self {
+            id,
+            label,
+            kind,
+            magnitude: per_tick,
+            beneficial,
+            duration: Timer::from_seconds(secs, TimerMode::Once),
+            tick: Some(Timer::from_seconds(1.0, TimerMode::Repeating)),
         }
     }
-}
 
-pub enum OvertimeUnit {
-    Second,
-    // Hour,
-    // Minute,
-}
+    fn modifier(id: &'static str, label: &'static str, kind: AuraKind, magnitude: f32, secs: f32, beneficial: bool) -> Self {
+        Self {
+            id,
+            label,
+            kind,
+            magnitude,
+            beneficial,
+            duration: Timer::from_seconds(secs, TimerMode::Once),
+            tick: None,
+        }
+    }
 
-pub fn apply_overtime(
-    entity: Entity,
-    commands: &mut Commands,
-    overtime: Overtime,
-    applied: &mut Option<Mut<OvertimeComponent>>,
-) {
-    if let Some(comp) = applied {
-        comp.applied.push(overtime);
-    } else {
-        let mut applied = Vec::with_capacity(100);
-
-        applied.push(overtime);
-
-        commands
-            .entity(entity)
-            .insert(OvertimeComponent { applied });
+    pub fn dot(id: &'static str, label: &'static str, per_sec: f32, secs: f32) -> Self {
+        Self::periodic(id, label, AuraKind::DamageOverTime, per_sec, secs, false)
+    }
+    pub fn hot(id: &'static str, label: &'static str, per_sec: f32, secs: f32) -> Self {
+        Self::periodic(id, label, AuraKind::HealOverTime, per_sec, secs, true)
+    }
+    pub fn slow(id: &'static str, label: &'static str, mult: f32, secs: f32) -> Self {
+        Self::modifier(id, label, AuraKind::Slow, mult, secs, false)
+    }
+    pub fn haste(id: &'static str, label: &'static str, mult: f32, secs: f32) -> Self {
+        Self::modifier(id, label, AuraKind::Haste, mult, secs, true)
+    }
+    pub fn vulnerability(id: &'static str, label: &'static str, mult: f32, secs: f32) -> Self {
+        Self::modifier(id, label, AuraKind::Vulnerability, mult, secs, false)
     }
 }
 
-pub fn _remove_overtime(
-    entity: Entity,
-    commands: &mut Commands,
-    overtime: Overtime,
-    applied: &mut Option<OvertimeComponent>,
-) {
-    // let ent_commands = commands.entity(entity);
+/// Active auras on an entity. Add this to anything that should be buff/debuffable.
+#[derive(Component, Default)]
+pub struct Auras {
+    pub active: Vec<Aura>,
+}
 
-    if let Some(comp) = applied {
-        comp.applied.push(overtime);
-    } else {
-        let mut applied = Vec::with_capacity(100);
+impl Auras {
+    /// Add an aura, or refresh the existing one with the same id.
+    pub fn add(&mut self, aura: Aura) {
+        if let Some(existing) = self.active.iter_mut().find(|a| a.id == aura.id) {
+            *existing = aura;
+        } else {
+            self.active.push(aura);
+        }
+    }
 
-        applied.push(overtime);
+    /// Net movement-speed multiplier from all Slow/Haste auras.
+    pub fn speed_multiplier(&self) -> f32 {
+        self.active
+            .iter()
+            .filter(|a| matches!(a.kind, AuraKind::Slow | AuraKind::Haste))
+            .map(|a| a.magnitude)
+            .product()
+    }
 
-        commands
-            .entity(entity)
-            .insert(OvertimeComponent { applied });
+    /// Net incoming-damage multiplier from all Vulnerability auras.
+    pub fn incoming_damage_multiplier(&self) -> f32 {
+        self.active
+            .iter()
+            .filter(|a| a.kind == AuraKind::Vulnerability)
+            .map(|a| a.magnitude)
+            .product()
     }
 }
 
-fn overtime_system(
-    mut entities: Query<(Entity, &mut Health, &mut OvertimeComponent)>,
+/// Apply an aura to an entity that may or may not already have an [`Auras`]
+/// component. `existing` is the optional component fetched from a query.
+pub fn apply_aura(
+    commands: &mut Commands,
+    entity: Entity,
+    aura: Aura,
+    existing: &mut Option<Mut<Auras>>,
+) {
+    if let Some(auras) = existing {
+        auras.add(aura);
+    } else {
+        let mut auras = Auras::default();
+        auras.add(aura);
+        commands.entity(entity).try_insert(auras);
+    }
+}
+
+/// Advance aura timers, apply periodic effects, and drop expired auras.
+fn tick_auras(
     time: Res<Time>,
     mut commands: Commands,
+    mut query: Query<(Entity, &mut Health, &mut Auras)>,
 ) {
-    for (entity, mut health, mut overtime_comp) in entities.iter_mut() {
-        for overtime in (*overtime_comp.applied).iter_mut() {
-            if overtime.timer.just_finished() {
-                if overtime.damage_healing_flag {
-                    apply_health(&mut commands, entity, overtime.amount, &mut health)
-                } else {
-                    apply_damage(&mut commands, entity, overtime.amount, &mut health)
-                }
+    let dt = time.delta();
+    for (entity, mut health, mut auras) in &mut query {
+        // Snapshot the vulnerability multiplier before the mutable iteration so
+        // DoTs respect it.
+        let vuln = auras.incoming_damage_multiplier();
 
-                overtime.count -= 1;
-
-                // if overtime.count < 1 {
-
-                //     // add all of the depleted timings to the end
-                //     overtime_comp.applied.swap(i, (overtime_comp.applied.len() - 1));
-                //     remove_count += 1;
-                // }
+        for aura in auras.active.iter_mut() {
+            aura.duration.tick(dt);
+            let Some(tick) = aura.tick.as_mut() else {
+                continue;
+            };
+            tick.tick(dt);
+            if !tick.just_finished() {
+                continue;
             }
-
-            overtime.timer.tick(time.delta());
+            match aura.kind {
+                AuraKind::DamageOverTime => {
+                    let dmg = (aura.magnitude * vuln).round() as u32;
+                    apply_damage(&mut commands, entity, dmg, &mut health);
+                }
+                AuraKind::HealOverTime => {
+                    apply_health(&mut commands, entity, aura.magnitude.round() as u32, &mut health);
+                }
+                _ => {}
+            }
         }
 
-        // removed depleted dps
-        overtime_comp.applied.retain(|value| value.count > 0);
-
-        // remove the buff if there are no overtimes working on the thing
-        if overtime_comp.applied.is_empty() {
-            if let Ok(mut ent) = commands.get_entity(entity) {
-                ent.remove::<OvertimeComponent>();
-            }
-        };
+        auras.active.retain(|a| !a.duration.is_finished());
     }
 }
 
-/// MOVEMENT EFFECT
-struct _MovementEffect {
-    decrease_increase_flag: bool, // true -> increase, false -> decrease,
-    percentage_change: u8, // value between 1-100 that determines how fast/slow this effect makes the target
+/// Debug/demo self-buff: press `B` for a Battle Shout (haste + regen).
+fn buff_input(keys: Res<ButtonInput<KeyCode>>, mut players: Query<&mut Auras, With<Player>>) {
+    if !keys.just_pressed(KeyCode::KeyB) {
+        return;
+    }
+    if let Ok(mut auras) = players.single_mut() {
+        auras.add(Aura::haste("battle_shout", "Haste", 1.4, 8.0));
+        auras.add(Aura::hot("regen", "Regen", 5.0, 8.0));
+    }
 }
 
-/// DAMAGE INCREMENT/DECREMENT
-struct _DamageChange {
-    amount: u32,
-    value_type: _DamageChangeType,
+// --- HUD: a row of buff/debuff icons for the player --------------------------
+
+const AURA_SLOTS: usize = 8;
+
+#[derive(Component)]
+struct AuraSlot(usize);
+
+fn setup_aura_ui(mut commands: Commands, asset_server: Res<AssetServer>) {
+    let font = asset_server.load("Rosela.ttf");
+    commands
+        .spawn((Node {
+            position_type: PositionType::Absolute,
+            top: Val::Px(60.0),
+            left: Val::Percent(50.0),
+            margin: UiRect::left(Val::Px(-((AURA_SLOTS as f32) * 46.0) / 2.0)),
+            column_gap: Val::Px(6.0),
+            ..default()
+        },))
+        .with_children(|row| {
+            for i in 0..AURA_SLOTS {
+                row.spawn((
+                    Node {
+                        width: Val::Px(40.0),
+                        height: Val::Px(40.0),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        border: UiRect::all(Val::Px(2.0)),
+                        ..default()
+                    },
+                    BorderColor::all(Color::srgba(0.0, 0.0, 0.0, 0.6)),
+                    BackgroundColor(Color::NONE),
+                    Visibility::Hidden,
+                    Text::new(""),
+                    TextFont {
+                        font: font.clone().into(),
+                        font_size: FontSize::Px(14.0),
+                        ..default()
+                    },
+                    TextColor(Color::WHITE),
+                    AuraSlot(i),
+                ));
+            }
+        });
 }
 
-enum _DamageChangeType {
-    Percent,
-    Amount,
-}
+fn update_aura_ui(
+    players: Query<&Auras, With<Player>>,
+    mut slots: Query<(&AuraSlot, &mut Text, &mut BackgroundColor, &mut Visibility)>,
+) {
+    let auras = match players.single() {
+        Ok(a) => &a.active,
+        Err(_) => return,
+    };
 
-// fn emit_auras() {}
+    for (slot, mut text, mut bg, mut vis) in &mut slots {
+        if let Some(aura) = auras.get(slot.0) {
+            *vis = Visibility::Visible;
+            *bg = BackgroundColor(if aura.beneficial {
+                Color::srgba(0.15, 0.5, 0.2, 0.85)
+            } else {
+                Color::srgba(0.55, 0.13, 0.13, 0.85)
+            });
+            let secs = aura.duration.remaining_secs().ceil() as u32;
+            *text = Text::new(format!("{}\n{}", aura.label, secs));
+        } else {
+            *vis = Visibility::Hidden;
+        }
+    }
+}
 
 pub struct AurasPlugin;
 
 impl Plugin for AurasPlugin {
     fn build(&self, app: &mut bevy::prelude::App) {
-        // app.add_system(emit_auras);
-        app.add_systems(Update, overtime_system);
+        app.add_systems(Startup, setup_aura_ui)
+            .add_systems(Update, (tick_auras, buff_input, update_aura_ui));
     }
 }

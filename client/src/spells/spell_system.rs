@@ -3,7 +3,7 @@ use std::{cmp::min, time::Duration};
 use bevy::prelude::*;
 
 use crate::{
-    auras::{apply_overtime, Overtime, OvertimeComponent},
+    auras::{apply_aura, Aura, Auras},
     character_controller::Player,
     damage::Damage,
     damage_text::spawn_damage_text_on_entity,
@@ -55,7 +55,7 @@ pub fn spell_system(
             Entity,
             &Transform,
             &mut Health,
-            Option<&mut OvertimeComponent>,
+            Option<&mut Auras>,
         ),
         (With<Health>, Without<Player>),
     >,
@@ -96,22 +96,21 @@ fn cast_spell(
     // rather than at the feet.
     let spawn = character.translation + Vec3::Y * 1.2;
 
-    commands
-        .spawn((
-            Mesh3d(meshes.add(Sphere::new(0.2).mesh().ico(18).unwrap())),
-            MeshMaterial3d(materials.add(Color::srgb(0.0, 0.0, 0.0))),
-            Transform::from_translation(spawn),
-            Lifetime {
-                timer: Timer::from_seconds(1.0, TimerMode::Once),
-            },
-            Name::new("Bullet"),
-            Damage { amount: 10 },
-            Projectile {
-                despawn_after_hit: true,
-                speed: 1.0,
-                direction,
-            },
-        ));
+    commands.spawn((
+        Mesh3d(meshes.add(Sphere::new(0.2).mesh().ico(18).unwrap())),
+        MeshMaterial3d(materials.add(Color::srgb(0.0, 0.0, 0.0))),
+        Transform::from_translation(spawn),
+        Lifetime {
+            timer: Timer::from_seconds(1.0, TimerMode::Once),
+        },
+        Name::new("Bullet"),
+        Damage { amount: 10 },
+        Projectile {
+            despawn_after_hit: true,
+            speed: 1.0,
+            direction,
+        },
+    ));
 }
 
 fn basic_attack(
@@ -122,30 +121,37 @@ fn basic_attack(
             Entity,
             &Transform,
             &mut Health,
-            Option<&mut OvertimeComponent>,
+            Option<&mut Auras>,
         ),
         (With<Health>, Without<Player>),
     >,
 ) {
     let player = player.translation;
 
-    for (entity, transform, mut health, mut overtime_comp) in other_entities.iter_mut() {
+    for (entity, transform, mut health, mut auras) in other_entities.iter_mut() {
         let distance = ((utils::safe_minus(transform.translation.z, player.z)).powi(2)
             + (utils::safe_minus(transform.translation.x, player.x)).powi(2))
         .sqrt();
 
         if distance < 2.0 {
-            let amount = 10;
+            // Vulnerability debuffs make the strike land harder.
+            let mult = auras
+                .as_ref()
+                .map(|a| a.incoming_damage_multiplier())
+                .unwrap_or(1.0);
+            let amount = (10.0 * mult).round() as u32;
 
             spawn_damage_text_on_entity(commands, entity, amount);
 
             health.current = health.current - min(amount, health.current);
 
-            apply_overtime(
-                entity,
+            // Rend (DoT) + Sunder (vulnerability) debuffs.
+            apply_aura(commands, entity, Aura::dot("rend", "Rend", 3.0, 5.0), &mut auras);
+            apply_aura(
                 commands,
-                Overtime::damage_per_second(3, 5),
-                &mut overtime_comp,
+                entity,
+                Aura::vulnerability("sunder", "Sunder", 1.5, 8.0),
+                &mut auras,
             );
         }
     }

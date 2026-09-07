@@ -197,7 +197,13 @@ fn gamepad_input(
 fn movement(
     mut movement_event_reader: MessageReader<MovementAction>,
     move_res: Res<crate::MovementResource>,
-    mut controllers: Query<(&JumpImpulse, &mut Velocity, &mut VerticalVelocity, Has<Grounded>)>,
+    mut controllers: Query<(
+        &JumpImpulse,
+        &mut Velocity,
+        &mut VerticalVelocity,
+        Has<Grounded>,
+        Option<&crate::auras::Auras>,
+    )>,
 ) {
     let mut desired = Vec2::ZERO;
     let mut jump = false;
@@ -209,9 +215,11 @@ fn movement(
     }
     desired = desired.clamp_length_max(1.0);
 
-    for (jump_impulse, mut velocity, mut vertical_velocity, is_grounded) in &mut controllers {
-        velocity.linear.x = desired.x * move_res.speed;
-        velocity.linear.z = desired.y * move_res.speed;
+    for (jump_impulse, mut velocity, mut vertical_velocity, is_grounded, auras) in &mut controllers {
+        // Slow/haste auras scale movement speed.
+        let speed = move_res.speed * auras.map(|a| a.speed_multiplier()).unwrap_or(1.0);
+        velocity.linear.x = desired.x * speed;
+        velocity.linear.z = desired.y * speed;
         if jump && is_grounded {
             vertical_velocity.0 = jump_impulse.0;
         }

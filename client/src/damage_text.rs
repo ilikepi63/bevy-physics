@@ -8,7 +8,9 @@ use crate::{
 };
 
 pub fn spawn_damage_text_on_entity(commands: &mut Commands, entity: Entity, value: u32) {
-    commands.entity(entity).insert(AppliedDamage { value });
+    // `try_insert` so a lethal hit that despawns the target this same frame
+    // doesn't panic when this command's buffer is applied.
+    commands.entity(entity).try_insert(AppliedDamage { value });
 }
 
 #[derive(Component)]
@@ -139,7 +141,9 @@ fn spawn_damage_text_children(
                 timer: Timer::from_seconds(2.0, TimerMode::Once),
             });
 
-        commands.entity(entity).remove::<AppliedDamage>();
+        // The target may have died (and been despawned) since the damage was
+        // applied — `try_remove` tolerates that instead of panicking.
+        commands.entity(entity).try_remove::<AppliedDamage>();
     }
 }
 

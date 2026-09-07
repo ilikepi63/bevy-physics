@@ -1,0 +1,143 @@
+#![allow(clippy::type_complexity)]
+
+use auras::AurasPlugin;
+use bevy::app::{Startup, Update};
+use bevy::prelude::{
+    bevy_main, App, ButtonInput, Component, MouseButton, Query, Res, Resource, With,
+};
+use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+use bevy::DefaultPlugins;
+use bevy_rapier3d::prelude::*;
+use character_controller::{create_character_controller, update_character_transform};
+use damage_text::DamageTextPlugin;
+use enemy::EnemyPlugin;
+use fps_measure::{setup_fps_counter, fps_text_update_system};
+use health::health_system;
+use health_bars::HealthBarPlugin;
+use lifetime::LifetimePlugin;
+use map::WorldPlugin;
+use projectile::ProjectilePlugin;
+use spells::SpellsPlugin;
+use ui::UIPlugin;
+use bevy::diagnostic::FrameTimeDiagnosticsPlugin;
+
+pub mod character_controller;
+mod character_model;
+mod aoe;
+mod auras;
+mod controller;
+mod damage;
+mod damage_text;
+pub mod enemy;
+mod health;
+pub mod health_bars;
+pub mod hit_box;
+mod keybindings;
+mod lifetime;
+mod loot;
+mod map;
+pub mod orbit_camera;
+mod particles;
+mod player_animation;
+pub mod projectile;
+mod quest;
+mod spells;
+mod touch_controls;
+mod ui;
+pub mod utils;
+mod server;
+mod fps_measure;
+
+pub const PLAYER: u16 = 0b1;
+pub const STATIC_GEOMETRY: u16 = 0b10;
+
+#[derive(Resource)]
+pub struct MovementResource {
+    pub speed: f32,
+}
+
+impl Default for MovementResource {
+    fn default() -> Self {
+        Self { speed: 7.0 }
+    }
+}
+
+#[derive(Component)]
+struct Despawnable {}
+
+#[derive(Component)]
+pub struct Floor {}
+
+/// Application entry point, shared by the desktop binary (`src/main.rs`) and the
+/// Android build. `#[bevy_main]` additionally generates the `android_main` entry
+/// point (stashing the `AndroidApp`) when compiling for `target_os = "android"`.
+#[bevy_main]
+pub fn main() {
+    App::new()
+        .init_resource::<InputState>()
+        .init_resource::<MovementResource>()
+        .add_plugins((
+            DefaultPlugins,
+            RapierPhysicsPlugin::<NoUserData>::default(),
+            controller::CharacterControllerPlugin,
+            FrameTimeDiagnosticsPlugin::default(),
+            orbit_camera::OrbitCameraPlugin,
+            EnemyPlugin,
+            LifetimePlugin,
+            HealthBarPlugin,
+            ProjectilePlugin,
+            DamageTextPlugin,
+            AurasPlugin,
+            UIPlugin,
+            SpellsPlugin,
+            aoe::AoeTargetingPlugin,
+        ))
+        .add_plugins((
+            WorldPlugin,
+            server::NetworkClientPlugin,
+            touch_controls::TouchControlsPlugin,
+            quest::QuestPlugin,
+            keybindings::KeybindingsPlugin,
+            loot::LootPlugin,
+            player_animation::PlayerAnimationPlugin,
+        ))
+        .add_systems(
+            Startup,
+            (create_character_controller, setup_fps_counter),
+        )
+        .add_systems(
+            Update,
+            (
+                cursor_grab,
+                health_system,
+                update_character_transform,
+                fps_text_update_system,
+            ),
+        )
+        .run();
+}
+
+#[derive(Resource, Default)]
+struct InputState {}
+
+fn cursor_grab(
+    buttons: Res<ButtonInput<MouseButton>>,
+    mut primary_window: Query<&mut CursorOptions, With<PrimaryWindow>>,
+) {
+    if let Ok(mut cursor_options) = primary_window.single_mut() {
+        if buttons.just_pressed(MouseButton::Right) {
+            // `Locked` pins the cursor to the centre so dragging never hits the
+            // window edge and stalls rotation — the correct mode for mouse-look.
+            // (`Confined` only keeps it in-window and stops emitting motion at the
+            // edge, which reads as "the camera won't keep turning".)
+            cursor_options.grab_mode = CursorGrabMode::Locked;
+            cursor_options.visible = false;
+        }
+
+        if buttons.just_released(MouseButton::Right) {
+            cursor_options.grab_mode = CursorGrabMode::None;
+            cursor_options.visible = true;
+        }
+    }
+}
+

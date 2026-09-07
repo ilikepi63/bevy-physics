@@ -3,6 +3,14 @@ name = "bevy-physics-client"
 version.workspace = true
 edition.workspace = true
 
+# Shared library crate holding all app logic. Built as an `rlib` for the desktop
+# binary to link against, and as a `cdylib` for the Android APK (cargo-apk /
+# NativeActivity load `libbevy_physics_client.so` and call its `android_main`).
+[lib]
+name = "bevy_physics_client"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
 [[bin]]
 name = "main"
 path = "src/main.rs"
@@ -11,3 +19,35 @@ path = "src/main.rs"
 bevy.workspace = true
 bevy_rapier3d.workspace = true
 bevy-physics-common = { path = "../common" }
+
+# On Android, Bevy needs an activity backend. cargo-apk generates a
+# NativeActivity manifest, so we use the matching `android-native-activity`
+# feature (GameActivity would require a Gradle/Java build instead).
+[target.'cfg(target_os = "android")'.dependencies]
+bevy = { workspace = true, features = ["android-native-activity"] }
+
+# ---------------------------------------------------------------------------
+# cargo-apk configuration (`cargo apk build -p bevy-physics-client`).
+# ---------------------------------------------------------------------------
+[package.metadata.android]
+package = "org.bevyphysics.mmo"
+apk_name = "bevymmo"
+# Bundle the game assets (client/assets is a symlink to the repo-root assets/).
+assets = "assets"
+# Build for 64-bit ARM (real devices). Add "x86_64-linux-android" for emulators.
+build_targets = ["aarch64-linux-android"]
+
+# min_sdk 26: Bevy's audio (cpal) links Android's AAudio, whose `libaaudio.so`
+# only exists in the NDK sysroot from API 26+ (linking at 24 fails with
+# `unable to find library -laaudio`).
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 34
+
+[package.metadata.android.application]
+label = "Bevy MMO"
+
+# wgpu on Android runs over Vulkan/GLES; lock to landscape for the TPS camera.
+[package.metadata.android.application.activity]
+orientation = "landscape"
+config_changes = "orientation|keyboardHidden|screenSize"

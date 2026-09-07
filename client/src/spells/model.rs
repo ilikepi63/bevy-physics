@@ -4,7 +4,7 @@ use bevy::prelude::Message;
 
 use crate::auras::Aura;
 
-#[derive(Message)]
+#[derive(Message, Clone, Copy)]
 pub enum CastTime {
     Instant,
     Duration(Duration),

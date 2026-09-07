@@ -128,10 +128,34 @@ bevy-physics/
 - **Blender** – low-poly assets
 
 ## Milestones
-1. [ ] Bevy 0.19 upgrade + workspace restructure
-2. [ ] Server with rapier physics + UDP
-3. [ ] Client-server sync (2 players move/shoot)
-4. [ ] 3 classes with abilities
+1. [x] Bevy 0.19 upgrade + workspace restructure (`common` / `server` / `client`)
+2. [~] Authoritative server + UDP — 20 Hz sim, movement/combat validation, snapshots.
+       Uses `std::net::UdpSocket` (flat ground); rapier physics + QUIC/`quinn` still TODO.
+3. [~] Client-server sync — client connects, streams input, receives snapshots and
+       spawns remote avatars. Client-side prediction / reconciliation still TODO.
+4. [~] 3 classes with abilities — data + server resolution (projectile/AoE/cone/dash/
+       heal/shield) done and tested. Client hotbar UI + VFX still TODO.
 5. [ ] Mobile touch controls
 6. [ ] Android APK build
 7. [ ] Dungeon with AI mobs
+
+## Current status (2026-08-31)
+**Done & tested**
+- Workspace: `common` (shared types, 4 tests), `server` (sim + UDP, 3 unit + 1 e2e
+  netcode test), `client` (Bevy 0.19.1 + rapier 0.36).
+- **World:** procedural Elwynn-Forest overworld in `client/src/map.rs` (`WorldPlugin`) —
+  vertex-coloured rolling hills, carved river + water, dirt road, wooden bridge,
+  Goldshire village + Northshire abbey, low-poly trees/rocks, warm sun + distance fog.
+- **Characters:** low-poly WoW-style humans (`client/src/character_model.rs`) replace the
+  capsule — Stormwind footman (player) / Defias bandit (enemies).
+- **Netcode:** authoritative server binary (`cargo run -p bevy-physics-server -- [port]`);
+  client opts in with `BEVYMMO_SERVER=host:port` (also `BEVYMMO_CLASS`, `BEVYMMO_NAME`).
+  Verified: real client connects, is welcomed, streams input, server simulates it.
+- Fixed a pre-existing `B0001` query-conflict panic that prevented the app from running.
+
+**Next**
+- Client-side prediction + reconciliation (server already returns `last_processed_input`).
+- Share the terrain height field with the server (currently flat ground at y=5).
+- Hotbar UI with cooldown/resource indicators; ability VFX; class selection screen.
+- Mobile: touch joysticks + ability buttons; `cargo apk` build; LOD/perf pass.
+- Content: dungeon instances, AI mobs (aggro/patrol/flee), loot.

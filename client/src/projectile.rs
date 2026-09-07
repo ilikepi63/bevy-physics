@@ -1,6 +1,6 @@
 use crate::{
-    damage::Damage, damage_text::spawn_damage_text_on_entity, health::Health, hit_box::HitBox,
-    utils::safe_minus,
+    auras::Auras, damage::Damage, damage_text::spawn_damage_text_on_entity, health::Health,
+    hit_box::HitBox, utils::safe_minus,
 };
 use bevy::prelude::*;
 use std::cmp::min;
@@ -14,10 +14,12 @@ pub struct Projectile {
 
 pub fn projectile_system(
     mut commands: Commands,
-    mut hitboxes: Query<(Entity, &Transform, &HitBox, &mut Health)>,
+    mut hitboxes: Query<(Entity, &Transform, &HitBox, &mut Health, Option<&Auras>)>,
     projectiles: Query<(Entity, &Transform, &Projectile, &Damage)>,
 ) {
-    for (entity, transform, hitbox, mut health) in hitboxes.iter_mut() {
+    for (entity, transform, hitbox, mut health, auras) in hitboxes.iter_mut() {
+        // Vulnerability auras on the target scale incoming projectile damage.
+        let mult = auras.map(|a| a.incoming_damage_multiplier()).unwrap_or(1.0);
         for (projectile_entity, projectile_transform, projectile, damage) in projectiles.iter() {
             // calculate that a projectile is in the range
             // let  = transform.translation.z - projectile_transform.translation.z;
@@ -31,9 +33,10 @@ pub fn projectile_system(
             .sqrt();
 
             if distance < hitbox.radius as f32 {
-                spawn_damage_text_on_entity(&mut commands, entity, damage.amount);
+                let dmg = (damage.amount as f32 * mult).round() as u32;
+                spawn_damage_text_on_entity(&mut commands, entity, dmg);
 
-                health.current = health.current - min(damage.amount, health.current);
+                health.current = health.current - min(dmg, health.current);
 
                 if projectile.despawn_after_hit {
                     commands.entity(projectile_entity).despawn();
