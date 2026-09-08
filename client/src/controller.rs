@@ -18,7 +18,10 @@ impl Plugin for CharacterControllerPlugin {
                 )
                     .chain(),
             )
-            .add_systems(PostUpdate, terrain_vertical)
+            // Vertical is resolved by the KCC's own collide-and-slide against
+            // real colliders — the heightfield terrain outdoors and authored
+            // meshes (dungeons, buildings) indoors. One path for both.
+            .add_systems(PostUpdate, physics_grounding)
             .add_systems(Update, debug_log_position);
     }
 }
@@ -47,14 +50,12 @@ pub struct JumpImpulse(f32);
 #[derive(Component)]
 pub struct ControllerGravity(pub Vec3);
 
-/// Vertical velocity owned exclusively by [`terrain_vertical`].
+/// The character's own vertical velocity (gravity accumulation + jump impulse).
 ///
-/// This is deliberately *separate* from the `Velocity` component: Rapier's
+/// Deliberately *separate* from the `Velocity` component: Rapier's
 /// `writeback_rigid_bodies` overwrites `Velocity` every physics step with the
-/// kinematic body's position-derived velocity. When the character is snapped up
-/// a slope, that writeback injects a positive `linear.y`, which the analytic
-/// integrator would then treat as an upward launch — sending the capsule flying
-/// into the sky. Keeping our own vertical velocity here isolates it from Rapier.
+/// kinematic body's position-derived value, which would clobber our integrated
+/// fall/jump speed. Keeping it here isolates it from that writeback.
 #[derive(Component, Default)]
 pub struct VerticalVelocity(pub f32);
 
@@ -226,56 +227,52 @@ fn movement(
     }
 }
 
-/// Feed only the *horizontal* velocity to the kinematic character controller so
-/// it resolves collisions with props and walls (trees, buildings, rocks). The
-/// vertical axis is handled analytically in [`terrain_vertical`] — driving Y off
-/// the terrain height field avoids the capsule launching off steep trimesh
-/// faces (e.g. the river banks), which is a well-known failure mode of
-/// collide-and-slide controllers on triangle meshes.
+/// Feed the requested motion to the kinematic character controller. We integrate
+/// gravity into the vertical velocity and send the full 3D translation, so the
+/// KCC's collide-and-slide walks the character over whatever collider is beneath
+/// it — the heightfield terrain outdoors, authored meshes indoors. The grounded
+/// reset happens after the physics step in [`physics_grounding`].
+///
+/// The overworld terrain uses a [`Collider::heightfield`] (not a trimesh) so
+/// this collide-and-slide behaves: heightfields have continuous, well-defined
+/// normals, so the capsule no longer launches off the ambiguous edge normals a
+/// triangle-soup collider produces on steep faces (river banks).
 fn apply_controller_translation(
     time: Res<Time>,
-    mut controllers: Query<(&mut KinematicCharacterController, &Velocity)>,
+    mut controllers: Query<(
+        &mut KinematicCharacterController,
+        &Velocity,
+        &mut VerticalVelocity,
+        &ControllerGravity,
+    )>,
 ) {
     let dt = time.delta_secs();
-    for (mut controller, velocity) in &mut controllers {
-        controller.translation = Some(Vec3::new(velocity.linear.x * dt, 0.0, velocity.linear.z * dt));
+    for (mut controller, velocity, mut vertical_velocity, gravity) in &mut controllers {
+        vertical_velocity.0 += gravity.0.y * dt;
+        controller.translation = Some(Vec3::new(
+            velocity.linear.x * dt,
+            vertical_velocity.0 * dt,
+            velocity.linear.z * dt,
+        ));
     }
 }
 
-/// Analytic vertical resolution against the Elwynn terrain height field.
-///
-/// Runs after physics (in `PostUpdate`) so it has the controller's resolved
-/// horizontal position. Keeps the character glued to the ground on slopes,
-/// applies gravity while airborne and lets jumps arc naturally.
-fn terrain_vertical(
-    time: Res<Time>,
+/// KCC-driven grounding: read Rapier's collide-and-slide result and use its
+/// `grounded` flag to cancel downward velocity and toggle [`Grounded`]. Runs in
+/// `PostUpdate`, after the physics step has produced the output.
+fn physics_grounding(
     mut commands: Commands,
-    mut query: Query<(Entity, &mut Transform, &mut VerticalVelocity, &ControllerGravity), With<CharacterController>>,
+    mut query: Query<
+        (Entity, &mut VerticalVelocity, &KinematicCharacterControllerOutput),
+        With<CharacterController>,
+    >,
 ) {
-    let dt = time.delta_secs();
-    // Half the capsule height (0.5) + radius (0.4) so the feet rest on the ground.
-    const FEET_OFFSET: f32 = 0.9;
-
-    for (entity, mut transform, mut vertical_velocity, gravity) in &mut query {
-        let ground = crate::map::terrain_height(transform.translation.x, transform.translation.z)
-            + FEET_OFFSET;
-
-        // Rising from a jump, or floating above the surface → integrate gravity.
-        if vertical_velocity.0 > 0.0 || transform.translation.y > ground + 0.05 {
-            vertical_velocity.0 += gravity.0.y * dt;
-            transform.translation.y += vertical_velocity.0 * dt;
-            if transform.translation.y <= ground {
-                transform.translation.y = ground;
+    for (entity, mut vertical_velocity, output) in &mut query {
+        if output.grounded {
+            // Standing/landed: cancel accumulated fall (keep upward jump speed).
+            if vertical_velocity.0 < 0.0 {
                 vertical_velocity.0 = 0.0;
             }
-        } else {
-            // Grounded: snap to the surface (handles walking up/down hills).
-            transform.translation.y = ground;
-            vertical_velocity.0 = 0.0;
-        }
-
-        let grounded = transform.translation.y <= ground + 0.05;
-        if grounded {
             commands.entity(entity).insert(Grounded);
         } else {
             commands.entity(entity).remove::<Grounded>();
@@ -302,9 +299,12 @@ fn debug_log_position(
     if *acc >= 0.5 {
         *acc = 0.0;
         if let Ok(t) = query.single() {
+            // Feet rest at terrain surface + capsule half-height(0.5)+radius(0.4).
+            let expected = crate::map::terrain_height(t.translation.x, t.translation.z) + 0.9;
             info!(
-                "PLAYERPOS {:.2} {:.2} {:.2}",
-                t.translation.x, t.translation.y, t.translation.z
+                "PLAYERPOS {:.2} {:.2} {:.2} | ground+0.9={:.2} dy={:.2}",
+                t.translation.x, t.translation.y, t.translation.z, expected,
+                t.translation.y - expected
             );
         }
     }

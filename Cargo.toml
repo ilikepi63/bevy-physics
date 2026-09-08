@@ -5,6 +5,11 @@ members = [
     "common",
     "server",
 ]
+# The Fyrox migration spike is its own isolated workspace (keeps its rapier deps
+# away from the vendored `rapier3d` patch below).
+exclude = [
+    "fyrox-client",
+]
 
 [workspace.package]
 version = "0.1.0"

@@ -23,110 +23,25 @@ use crate::Floor;
 // World tuning constants
 // ---------------------------------------------------------------------------
 
-/// Side length of the (square) world, in metres.
-pub const WORLD_SIZE: f32 = 400.0;
+/// Terrain height, its noise helpers and tuning constants now live in
+/// `common::terrain` — the single source of truth shared byte-for-byte with the
+/// authoritative server. Re-export / import the pieces the client still uses.
+pub use bevy_physics_common::terrain::{WATER_LEVEL, WORLD_SIZE};
+use bevy_physics_common::obstacles::{self, Prop};
+use bevy_physics_common::terrain::{self, river_center_x, road_center_z, smoother, value_noise};
+
 const HALF: f32 = WORLD_SIZE * 0.5;
 /// Number of quads per side of the terrain grid.
 const GRID: usize = 100;
-/// Height of the flat water surface.  Anything the terrain carves below this
-/// reads as river / pond.
-pub const WATER_LEVEL: f32 = 2.2;
-/// Centre of the little village (Goldshire-ish) on the west bank.
-pub const TOWN_CENTER: Vec2 = Vec2::new(-30.0, 0.0);
-const TOWN_HEIGHT: f32 = 5.0;
+/// Centre of the little village; `terrain::height` flattens a plateau here.
+pub const TOWN_CENTER: Vec2 = Vec2::new(terrain::TOWN_CENTER_X, terrain::TOWN_CENTER_Z);
 
-// ---------------------------------------------------------------------------
-// Deterministic value noise
-// ---------------------------------------------------------------------------
-
-fn hash2(x: i32, z: i32) -> f32 {
-    let n = (x as u32)
-        .wrapping_mul(374_761_393)
-        .wrapping_add((z as u32).wrapping_mul(668_265_263));
-    let mut h = n ^ (n >> 13);
-    h = h.wrapping_mul(1_274_126_177);
-    ((h ^ (h >> 16)) & 0x00ff_ffff) as f32 / 0x00ff_ffff as f32
-}
-
-fn smoother(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
-}
-
-/// Value noise in `[0, 1]`.
-fn value_noise(x: f32, z: f32) -> f32 {
-    let xi = x.floor();
-    let zi = z.floor();
-    let xf = x - xi;
-    let zf = z - zi;
-    let (xi, zi) = (xi as i32, zi as i32);
-
-    let v00 = hash2(xi, zi);
-    let v10 = hash2(xi + 1, zi);
-    let v01 = hash2(xi, zi + 1);
-    let v11 = hash2(xi + 1, zi + 1);
-
-    let sx = smoother(xf);
-    let sz = smoother(zf);
-    let a = v00 + (v10 - v00) * sx;
-    let b = v01 + (v11 - v01) * sx;
-    a + (b - a) * sz
-}
-
-/// Fractal brownian motion in roughly `[-1, 1]`.
-fn fbm(mut x: f32, mut z: f32, octaves: u32) -> f32 {
-    let mut amp = 1.0;
-    let mut sum = 0.0;
-    let mut norm = 0.0;
-    for _ in 0..octaves {
-        sum += (value_noise(x, z) * 2.0 - 1.0) * amp;
-        norm += amp;
-        amp *= 0.5;
-        x *= 2.0;
-        z *= 2.0;
-    }
-    sum / norm
-}
-
-// ---------------------------------------------------------------------------
-// Terrain shaping
-// ---------------------------------------------------------------------------
-
-/// Meandering centre-line of the river (its x position for a given z).
-fn river_center_x(z: f32) -> f32 {
-    40.0 * (z * 0.012).sin() + 18.0 * (z * 0.028).cos()
-}
-
-/// Gentle east-west cart road (its z position for a given x).
-fn road_center_z(x: f32) -> f32 {
-    10.0 * (x * 0.02).sin()
-}
-
-/// The authoritative height of the ground at a world `(x, z)` — used both to
-/// build the visible mesh and to seat every prop on the surface.
+/// The authoritative height of the ground at a world `(x, z)`. Delegates to the
+/// shared [`terrain::height`] so the visible mesh, the heightfield collider and
+/// the server all agree. Kept as a thin wrapper because the client refers to it
+/// as `map::terrain_height` throughout.
 pub fn terrain_height(x: f32, z: f32) -> f32 {
-    // Broad rolling hills, kept comfortably above the water except where we
-    // deliberately carve the river.
-    let mut h = fbm(x * 0.010, z * 0.010, 4) * 7.0 + 13.0;
-    h += fbm(x * 0.045 + 11.0, z * 0.045 - 7.0, 3) * 1.6;
-
-    // Carve the river valley.
-    let d = (x - river_center_x(z)).abs();
-    let valley = 22.0;
-    if d < valley {
-        let t = smoother(d / valley); // 0 at the centre, 1 at the banks
-        let floor = WATER_LEVEL - 1.3;
-        h = floor + (h - floor) * (t * t);
-    }
-
-    // Flatten the village onto a gentle plateau.
-    let td = (Vec2::new(x, z) - TOWN_CENTER).length();
-    if td < 48.0 {
-        let w = 1.0 - smoother(((td - 16.0).max(0.0)) / 32.0);
-        h = h + (TOWN_HEIGHT - h) * w;
-    }
-
-    h
+    terrain::height(x, z)
 }
 
 /// Approximate surface normal from finite differences of the height field.
@@ -220,6 +135,29 @@ fn build_terrain() -> (Mesh, Vec<Vec3>, Vec<[u32; 3]>) {
     mesh.insert_indices(Indices::U32(indices));
 
     (mesh, col_points, tri_indices)
+}
+
+/// Build a Rapier heightfield collider that matches the terrain mesh exactly.
+///
+/// Sampled on the same `(GRID+1)²` grid over `[-HALF, HALF]` as [`build_terrain`].
+/// nalgebra's `DMatrix::from_vec(nrows, ncols, ..)` is column-major, so element
+/// `(row, col)` lives at `row + col * n`. Rapier maps matrix rows → local X and
+/// cols → local Z; `scale = (WORLD_SIZE, 1, WORLD_SIZE)` spreads the grid over
+/// the world and keeps heights unscaled. Spawned at the origin, matching the
+/// mesh's identity transform.
+fn terrain_heightfield_collider() -> Collider {
+    let n = GRID + 1;
+    let step = WORLD_SIZE / GRID as f32;
+    let mut heights = vec![0.0f32; n * n];
+    for row in 0..n {
+        for col in 0..n {
+            // Rapier maps matrix rows → local Z and cols → local X.
+            let z = -HALF + row as f32 * step; // rows → Z
+            let x = -HALF + col as f32 * step; // cols → X
+            heights[row + col * n] = terrain_height(x, z);
+        }
+    }
+    Collider::heightfield(heights, n, n, Vec3::new(WORLD_SIZE, 1.0, WORLD_SIZE))
 }
 
 /// A dirt-road ribbon that follows the cart track east-west across the map.
@@ -670,10 +608,12 @@ pub fn setup_map(
     let pal = Palette::new(&mut materials);
 
     // --- Terrain --------------------------------------------------------
-    // The terrain carries no physics collider: the character controller drives
-    // its vertical axis analytically from `terrain_height` (see `controller`),
-    // which avoids the capsule launching off steep trimesh faces. The mesh is
-    // still fully raycastable for ground-targeted abilities.
+    // The terrain uses a heightfield collider (not a trimesh): it's a single-
+    // valued height field by construction, and heightfields give collide-and-
+    // slide continuous, well-defined normals — so the KCC (see `controller`)
+    // resolves the character's vertical axis against it without the capsule
+    // launching off the ambiguous edge normals a triangle soup produces on
+    // steep faces (river banks).
     let (terrain_mesh, _col_points, _tri_indices) = build_terrain();
     let terrain_material = materials.add(StandardMaterial {
         base_color: Color::WHITE, // vertex colours drive the look
@@ -686,6 +626,8 @@ pub fn setup_map(
         Mesh3d(meshes.add(terrain_mesh)),
         MeshMaterial3d(terrain_material),
         Transform::IDENTITY,
+        RigidBody::Fixed,
+        terrain_heightfield_collider(),
         Floor {},
     ));
 
@@ -716,77 +658,46 @@ pub fn setup_map(
     spawn_bridge(&mut commands, &mut meshes, &pal);
 
     // --- Village (Goldshire) -------------------------------------------
-    spawn_abbey(&mut commands, &mut meshes, &pal, TOWN_CENTER + Vec2::new(0.0, -16.0));
-    let houses = [
-        (Vec2::new(-14.0, 6.0), 2.4, Vec3::new(7.0, 4.0, 6.0)),
-        (Vec2::new(-44.0, 8.0), -1.9, Vec3::new(6.0, 3.6, 5.5)),
-        (Vec2::new(-40.0, -6.0), 0.6, Vec3::new(8.0, 4.2, 6.5)),
-        (Vec2::new(-20.0, -8.0), 3.5, Vec3::new(6.5, 3.8, 5.5)),
-    ];
-    for (c, yaw, size) in houses {
-        spawn_house(&mut commands, &mut meshes, &pal, c, yaw, size);
-    }
-    spawn_well(&mut commands, &mut meshes, &pal, TOWN_CENTER + Vec2::new(-8.0, 0.0));
+    // Abbey + well come from the shared placement so the server collides them at
+    // the same spot.
+    spawn_abbey(
+        &mut commands,
+        &mut meshes,
+        &pal,
+        Vec2::new(obstacles::ABBEY_CENTER.0, obstacles::ABBEY_CENTER.1),
+    );
+    spawn_well(
+        &mut commands,
+        &mut meshes,
+        &pal,
+        Vec2::new(obstacles::WELL_CENTER.0, obstacles::WELL_CENTER.1),
+    );
 
-    // A fenced paddock at the edge of town.
+    // A fenced paddock at the edge of town. (Fences are cosmetic — not yet in
+    // the shared collision set.)
     spawn_fence(&mut commands, &mut meshes, &pal, Vec2::new(-52.0, -2.0), Vec2::new(-52.0, 12.0));
     spawn_fence(&mut commands, &mut meshes, &pal, Vec2::new(-52.0, 12.0), Vec2::new(-40.0, 12.0));
 
-    // --- Forest ---------------------------------------------------------
-    // Jittered grid scatter; skip water, road, town and steep ground.
-    let cell = 11.0;
-    let n = (WORLD_SIZE / cell) as i32;
-    for iz in -n / 2..n / 2 {
-        for ix in -n / 2..n / 2 {
-            let jx = (hash2(ix, iz) - 0.5) * cell * 0.9;
-            let jz = (hash2(ix + 999, iz - 999) - 0.5) * cell * 0.9;
-            let x = ix as f32 * cell + jx;
-            let z = iz as f32 * cell + jz;
-            if x.abs() > HALF - 6.0 || z.abs() > HALF - 6.0 {
-                continue;
+    // --- Props (houses, forest, rocks) ---------------------------------
+    // Spawned from `common::obstacles::props()` — the single source of truth the
+    // server also uses for collision, so visuals and colliders can't drift apart.
+    for prop in obstacles::props() {
+        match prop {
+            Prop::House { x, z, yaw, w, h, d } => {
+                spawn_house(&mut commands, &mut meshes, &pal, Vec2::new(x, z), yaw, Vec3::new(w, h, d));
             }
-
-            let h = terrain_height(x, z);
-            if h < WATER_LEVEL + 0.6 {
-                continue; // in the river
+            Prop::Tree { x, z, scale, pine, dark } => {
+                let base = Vec3::new(x, terrain_height(x, z), z);
+                if pine {
+                    spawn_pine(&mut commands, &mut meshes, &pal, base, scale, dark);
+                } else {
+                    spawn_oak(&mut commands, &mut meshes, &pal, base, scale);
+                }
             }
-            if (Vec2::new(x, z) - TOWN_CENTER).length() < 42.0 {
-                continue; // clearing for the village
-            }
-            if (z - road_center_z(x)).abs() < 6.0 {
-                continue; // keep the road clear
-            }
-            let slope = 1.0 - terrain_normal(x, z).y;
-            if slope > 0.4 {
-                continue; // too steep — leave bare rock
-            }
-
-            let r = hash2(ix * 7 + 3, iz * 13 + 5);
-            let density = hash2(ix - 31, iz + 17);
-            if density < 0.35 {
-                continue; // natural gaps / meadows
-            }
-
-            let base = Vec3::new(x, h, z);
-            let scale = 0.8 + hash2(ix + 5, iz + 5) * 0.7;
-            if r < 0.6 {
-                spawn_pine(&mut commands, &mut meshes, &pal, base, scale, r < 0.3);
-            } else {
-                spawn_oak(&mut commands, &mut meshes, &pal, base, scale);
+            Prop::Rock { x, z, r } => {
+                spawn_rock(&mut commands, &mut meshes, &pal, Vec3::new(x, terrain_height(x, z), z), r);
             }
         }
-    }
-
-    // --- Rocks ----------------------------------------------------------
-    for i in 0..70i32 {
-        let x = (hash2(i * 3 + 1, i - 4) - 0.5) * (WORLD_SIZE - 20.0);
-        let z = (hash2(i - 7, i * 5 + 2) - 0.5) * (WORLD_SIZE - 20.0);
-        let h = terrain_height(x, z);
-        if h < WATER_LEVEL + 0.4 {
-            continue;
-        }
-        let r = 0.7 + hash2(i * 11, i * 2) * 1.8;
-        spawn_rock(&mut commands, &mut meshes, &pal, Vec3::new(x, h, z), r);
     }
 }
 

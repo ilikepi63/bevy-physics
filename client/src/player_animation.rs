@@ -37,8 +37,8 @@ const RUN_SPEED: f32 = 2.5;
 /// Horizontal speed (m/s) above which we play the walk cycle.
 const WALK_SPEED: f32 = 0.3;
 /// How long the one-shot attack clip holds before locomotion resumes.
-/// Roughly the Archery_Shot_1 clip length (1.07s).
-const ATTACK_LEN: f32 = 1.0;
+/// Clip 3 (the weapon-swing / "fighting" clip) is 3.0s; hold a snappy slice.
+const ATTACK_LEN: f32 = 1.2;
 /// How long the one-shot spell-release clip holds after the fireball fires.
 const RELEASE_LEN: f32 = 1.5;
 /// glTF clip id whose `CastSpellFire` should trigger the release animation
@@ -151,7 +151,7 @@ fn build_graph(
         stand: nodes[9],
         walking: nodes[2],
         running: nodes[1],
-        attack: nodes[8],
+        attack: nodes[3],
         cast: nodes[3],
         release: nodes[6],
         clips: nodes,

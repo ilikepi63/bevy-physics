@@ -1,0 +1,13 @@
+
+[package]
+name = "fyrox_client"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+fyrox = {workspace = true}
+bevy-physics-common = { path = "../../common" }
+
+[features]
+default = ["fyrox/default"]
+dylib-engine = ["fyrox/dylib"]

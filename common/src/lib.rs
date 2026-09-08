@@ -10,8 +10,12 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod obstacles;
+pub mod terrain;
+
 /// Bumped whenever the wire format changes so mismatched builds fail fast.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// v2 added server-authoritative enemies to the world snapshot.
+pub const PROTOCOL_VERSION: u32 = 2;
 /// Authoritative simulation rate (ticks per second).
 pub const SERVER_TICK_HZ: u32 = 20;
 /// Rate at which the client streams inputs to the server.
@@ -322,6 +326,20 @@ pub struct PlayerSnapshot {
     pub last_processed_input: u32,
 }
 
+/// The replicated state of one server-controlled enemy (mob). Enemies live in
+/// their own id space, kept in a separate list from players so the two never
+/// collide on the wire.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct EnemySnapshot {
+    pub id: u32,
+    pub position: Vec3,
+    pub yaw: f32,
+    pub health: Health,
+    /// True while the enemy is winding up a melee strike — the client uses this
+    /// to telegraph the incoming hit (e.g. a lunge / scale pulse).
+    pub winding_up: bool,
+}
+
 /// The replicated state of one in-flight projectile.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
 pub struct ProjectileSnapshot {
@@ -358,6 +376,7 @@ pub enum ServerMessage {
     Snapshot {
         tick: Tick,
         players: Vec<PlayerSnapshot>,
+        enemies: Vec<EnemySnapshot>,
         projectiles: Vec<ProjectileSnapshot>,
     },
     /// Someone joined / left (so clients can spawn / despawn avatars promptly).
@@ -416,6 +435,13 @@ mod tests {
                 health: Health::new(180),
                 class: Class::Warrior,
                 last_processed_input: 7,
+            }],
+            enemies: vec![EnemySnapshot {
+                id: 1,
+                position: Vec3::new(4.0, 0.0, 5.0),
+                yaw: 1.2,
+                health: Health::new(30),
+                winding_up: true,
             }],
             projectiles: vec![],
         };

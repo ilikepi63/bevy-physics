@@ -5,6 +5,8 @@ pub struct ServerPlayer {
     pub name: String,
     pub class: Class,
     pub position: Vec3,
+    /// Spawn point — the player is returned here on respawn.
+    pub home: Vec3,
     pub velocity: Vec3,
     pub yaw: f32,
     pub health: Health,
@@ -12,6 +14,8 @@ pub struct ServerPlayer {
     pub shield: i32,
     /// Remaining cooldown per hotbar slot, in seconds.
     pub cooldowns: [f32; 3],
+    /// Respawn countdown while dead (0 = alive).
+    pub respawn: f32,
     pub latest_input: InputCommand,
     pub last_processed_input: u32,
 }
@@ -23,12 +27,14 @@ impl ServerPlayer {
             name,
             class,
             position,
+            home: position,
             velocity: Vec3::ZERO,
             yaw: 0.0,
             health: Health::new(class.base_health()),
             resource: class.resource_max(),
             shield: 0,
             cooldowns: [0.0; 3],
+            respawn: 0.0,
             latest_input: InputCommand::default(),
             last_processed_input: 0,
         }
