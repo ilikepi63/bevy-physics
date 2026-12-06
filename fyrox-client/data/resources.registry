@@ -1,6 +1,13 @@
 {
     "2593822d-5d64-437c-92a5-302d8fd68aa5": "data/character.glb",
+    "36e9f639-e8e9-4d5b-abd5-ace473c16dc7": "data/characters/player_male.glb",
+    "573f5440-3175-44c6-b24e-ba72347aeb7e": "data/characters/imp.glb",
+    "6b3bb89a-f7fa-4ae6-851d-d7245e070975": "data/props/dummy.glb",
+    "a18a6106-c1b6-4aeb-abf2-07c3103738cc": "data/characters/puglin.glb",
     "adf5ca40-e97c-4bc8-9776-1bc2e1aaf9e9": "data/map_albedo.png",
+    "bb902d4a-b993-4da3-b571-fb0ad95e7248": "data/props/sword.glb",
     "c11f40f5-21b2-4ee7-a484-8b3d0cfb646a": "data/map.glb",
+    "c48e009d-76be-479d-ae37-0e606d38ac22": "data/props/potion.glb",
     "c6e819ea-3de2-4c5c-b25b-6bbbbd40620d": "data/scene.rgs",
+    "e18a9389-49e7-4a65-8776-b8e3d580ca89": "data/props/coins.glb",
 }

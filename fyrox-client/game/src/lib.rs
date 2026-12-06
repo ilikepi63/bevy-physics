@@ -34,6 +34,7 @@ use fyrox::{
 use bevy_physics_common::obstacles::{self, Prop};
 use bevy_physics_common::terrain;
 
+mod actors;
 mod driver;
 mod game;
 mod net;
@@ -128,38 +129,6 @@ fn spawn_colored_box(
 ) -> Handle<Node> {
     let surface = SurfaceBuilder::new(SurfaceResource::new_embedded(SurfaceData::make_cube(
         Matrix4::identity(),
-    )))
-    .with_material(solid_color_material(color.0, color.1, color.2))
-    .build();
-    MeshBuilder::new(
-        BaseBuilder::new().with_local_transform(
-            TransformBuilder::new()
-                .with_local_position(pos)
-                .with_local_rotation(UnitQuaternion::from_axis_angle(&Vector3::y_axis(), yaw))
-                .with_local_scale(size)
-                .build(),
-        ),
-    )
-    .with_surfaces(vec![surface])
-    .build(&mut scene.graph)
-    .transmute()
-}
-
-/// A solid-colour cylinder (unit radius/height, scaled by `size`). Used for the
-/// training dummy so it reads as a target post rather than a crate.
-fn spawn_cylinder(
-    scene: &mut Scene,
-    pos: Vector3<f32>,
-    size: Vector3<f32>,
-    yaw: f32,
-    color: (u8, u8, u8),
-) -> Handle<Node> {
-    let surface = SurfaceBuilder::new(SurfaceResource::new_embedded(SurfaceData::make_cylinder(
-        20,
-        0.5,
-        1.0,
-        true,
-        &Matrix4::identity(),
     )))
     .with_material(solid_color_material(color.0, color.1, color.2))
     .build();

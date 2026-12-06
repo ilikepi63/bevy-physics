@@ -21,6 +21,15 @@ pub struct NetLink {
 /// re-Hello is idempotent server-side).
 const HELLO_RETRY: Duration = Duration::from_secs(1);
 
+/// The class we join as (`BEVYMMO_CLASS`: warrior/priest, default mage).
+pub fn chosen_class() -> proto::Class {
+    match std::env::var("BEVYMMO_CLASS").as_deref() {
+        Ok("warrior") => proto::Class::Warrior,
+        Ok("priest") => proto::Class::Priest,
+        _ => proto::Class::Mage,
+    }
+}
+
 /// Spin up the socket thread and return the channel link. The address comes
 /// from `BEVYMMO_SERVER` or the bundled `data/server.txt` (see `game.rs`).
 pub fn connect(addr: &str) -> std::io::Result<NetLink> {
@@ -31,11 +40,7 @@ pub fn connect(addr: &str) -> std::io::Result<NetLink> {
     let (to_net_tx, to_net_rx) = channel::<proto::ClientMessage>();
     let (from_net_tx, from_net_rx) = channel::<proto::ServerMessage>();
 
-    let class = match std::env::var("BEVYMMO_CLASS").as_deref() {
-        Ok("warrior") => proto::Class::Warrior,
-        Ok("priest") => proto::Class::Priest,
-        _ => proto::Class::Mage,
-    };
+    let class = chosen_class();
     let name = std::env::var("BEVYMMO_NAME").unwrap_or_else(|_| "Adventurer".into());
     let hello = proto::encode(&proto::ClientMessage::Hello { name, class });
 

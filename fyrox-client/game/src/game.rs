@@ -25,7 +25,6 @@ use fyrox::{
     resource::model::{Model, ModelResourceExtension},
     resource::texture::Texture,
     scene::{
-        animation::AnimationPlayer,
         base::BaseBuilder,
         camera::{Camera, CameraBuilder},
         collider::{ColliderBuilder, ColliderShape, GeometrySource, TrimeshShape},
@@ -46,6 +45,7 @@ use bevy_physics_common::obstacles;
 use bevy_physics_common::terrain;
 use bevy_physics_common::Vec3 as CVec3;
 
+use crate::actors::{self, Actor, ActorModels};
 use crate::build_terrain;
 use crate::driver;
 use crate::net;
@@ -53,7 +53,6 @@ use crate::Input;
 
 use crate::spawn_box;
 use crate::spawn_colored_box;
-use crate::spawn_cylinder;
 use crate::FloatText;
 
 /// Walk speed (m/s), matching the Bevy client's `MovementResource`.
@@ -68,10 +67,10 @@ const CAM_DISTANCE: f32 = 7.0;
 const CAM_HEIGHT: f32 = 2.0;
 /// Mouse-look sensitivity (radians per pixel).
 const LOOK_SENS: f32 = 0.005;
-/// One-shot attack clip hold (Sword_Parry is ~1.9s).
-const ATTACK_LEN: f32 = 1.8;
+/// One-shot attack clip hold (Sword_Attack: 1.5 s raw, played at 1.5×).
+const ATTACK_LEN: f32 = 1.0;
 /// How long the spell-release animation holds after a cast fires.
-const CAST_RELEASE_LEN: f32 = 1.0;
+const CAST_RELEASE_LEN: f32 = 0.5;
 
 /// Floating-number lifetime (s) and how far it rises over that time (px).
 const FLOAT_LIFETIME: f32 = 1.4;
@@ -182,10 +181,14 @@ pub struct Game {
     #[visit(skip)]
     #[reflect(hidden)]
     footprints: Vec<obstacles::Footprint>,
-    /// The character glTF's `AnimationPlayer` node (found after instantiation).
+    /// Our own animated model (root = `character`).
     #[visit(skip)]
     #[reflect(hidden)]
-    anim_player: Handle<Node>,
+    local_actor: Option<Actor>,
+    /// Loaded character/monster/prop models, instantiated per actor.
+    #[visit(skip)]
+    #[reflect(hidden)]
+    models: ActorModels,
     /// Live HUD status line (fyrox-ui text widget).
     #[visit(skip)]
     #[reflect(hidden)]
@@ -203,7 +206,7 @@ pub struct Game {
     local_id: Option<proto::PlayerId>,
     #[visit(skip)]
     #[reflect(hidden)]
-    remotes: HashMap<proto::PlayerId, Handle<Node>>,
+    remotes: HashMap<proto::PlayerId, Actor>,
     #[visit(skip)]
     #[reflect(hidden)]
     input_accum: f32,
@@ -306,7 +309,7 @@ pub struct Game {
     /// and last-known health), keyed by enemy id — same pattern as remotes.
     #[visit(skip)]
     #[reflect(hidden)]
-    server_enemies: HashMap<u32, Handle<Node>>,
+    server_enemies: HashMap<u32, Actor>,
     #[visit(skip)]
     #[reflect(hidden)]
     enemy_bars: HashMap<u32, Handle<UiNode>>,
@@ -343,10 +346,6 @@ pub struct Game {
     #[visit(skip)]
     #[reflect(hidden)]
     remote_debuff_icons: HashMap<proto::PlayerId, Handle<UiNode>>,
-    /// Latest snapshot position per remote, lerped toward for smooth movement.
-    #[visit(skip)]
-    #[reflect(hidden)]
-    remote_targets: HashMap<proto::PlayerId, Vector3<f32>>,
     /// Local player health, mirrored from our own authoritative PlayerSnapshot.
     #[visit(skip)]
     #[reflect(hidden)]
@@ -583,33 +582,15 @@ impl Game {
         // down — so the crosshair points at the horizon and aiming feels natural.
         self.cam_pitch = 0.0;
         let spawn = Vector3::new(self.char_x, self.char_y, self.char_z);
-        if let Ok(model) = block_on(
-            context
-                .resource_manager
-                .request::<Model>("data/character.glb"),
-        ) {
-            self.character = model.instantiate(&mut scene);
-            scene.graph[self.character]
-                .local_transform_mut()
-                .set_position(spawn);
-
-            // Find the AnimationPlayer the glTF import created, and log the clip
-            // names so we can confirm what's available.
-            if let Some((handle, node)) = scene
-                .graph
-                .pair_iter_mut()
-                .find(|(_, n)| n.cast::<AnimationPlayer>().is_some())
-            {
-                self.anim_player = handle;
-                if let Some(player) = node.cast::<AnimationPlayer>() {
-                    let names: Vec<_> = player
-                        .animations()
-                        .iter()
-                        .map(|a| a.name().to_string())
-                        .collect();
-                    fyrox::core::log::Log::info(format!("[spike] animations: {names:?}"));
-                }
+        self.models = ActorModels::load(&context.resource_manager);
+        let class = net::chosen_class();
+        if let Some(model) = self.models.for_class(class) {
+            let mut actor = Actor::spawn(&mut scene, model, spawn, 0.0, 1.0);
+            if let Some(weapon) = self.models.weapon_for_class(class) {
+                actor.attach_weapon(&mut scene, weapon);
             }
+            self.character = actor.root;
+            self.local_actor = Some(actor);
         }
 
         // Follow camera, aimed at the character.
@@ -1013,6 +994,7 @@ impl Game {
             .ok()
             .map(|scene| map_ground(scene, self.char_x, self.char_z, self.char_y + STEP_UP));
         let server_pos = self.local_snap_pos.map(|p| [p.x, p.y, p.z]);
+        let (clip, sheathed) = self.local_actor.as_ref().map_or(("", None), |a| a.debug_state());
         format!(
             concat!(
                 "{{\"ok\":true,\"frame\":{},\"time\":{:.3},",
@@ -1020,7 +1002,7 @@ impl Game {
                 "\"pos\":{},\"ground\":{},\"server_pos\":{},",
                 "\"connected\":{},\"local_id\":{},\"hp\":{},\"hp_max\":{},\"dead\":{},",
                 "\"cam_yaw\":{:.4},\"cam_pitch\":{:.4},",
-                "\"remotes\":{},\"enemies\":{}}}"
+                "\"remotes\":{},\"enemies\":{},\"clip\":{:?},\"sheathed\":{}}}"
             ),
             self.driver_frame,
             self.driver_time,
@@ -1039,6 +1021,8 @@ impl Game {
             self.cam_pitch,
             self.remotes.len(),
             self.server_enemies.len(),
+            clip,
+            sheathed.map_or("null".into(), |b| b.to_string()),
         )
     }
 
@@ -1380,40 +1364,36 @@ impl Plugin for Game {
         }
         let releasing = self.release_timer > 0.0;
 
-        // Drive animation, priority: cast > release > attack > run > idle.
-        // (Matches by substring so it's robust to import name-mangling.)
+        // Drive animation, priority: cast > release > attack > death/air/run > idle.
         if self.attack_timer > 0.0 {
             self.attack_timer -= dt;
         }
         let attacking = self.attack_timer > 0.0;
-        if self.anim_player.is_some() {
-            if let Some(player) = scene.graph[self.anim_player].cast_mut::<AnimationPlayer>() {
-                for anim in player.animations_mut().get_value_mut_silent().iter_mut() {
-                    // PLACEHOLDER cast/release clips (uuid-named) — swap these
-                    // substrings once the real cast/release clip ids are known.
-                    let on = if casting {
-                        anim.name().contains("01a07a2b") // cast (channel)
-                    } else if releasing {
-                        anim.name().contains("01a07a65") // release
-                    } else if attacking {
-                        anim.name().contains("Sword_Parry")
-                    } else if moving {
-                        anim.name().contains("Running")
-                    } else {
-                        anim.name().contains("Breathe")
-                    };
-                    anim.set_enabled(on);
-                    if on {
-                        // Cast channel + locomotion loop; attack/release are one-shot.
-                        anim.set_loop(!(attacking || releasing));
-                        if attacking && self.attack_rewind {
-                            anim.rewind();
-                        }
-                    }
-                }
-                self.attack_rewind = false;
+        if let Some(actor) = &mut self.local_actor {
+            if self.attack_rewind {
+                actor.trigger(actors::ATTACK, ATTACK_LEN);
             }
+            let clip = if self.dead {
+                actors::DEATH
+            } else if casting {
+                actors::CAST
+            } else if releasing {
+                actors::RELEASE
+            } else if attacking {
+                actors::ATTACK
+            } else if !grounded {
+                actors::JUMP
+            } else if moving {
+                actors::RUN
+            } else {
+                actors::IDLE
+            };
+            // Spells are cast empty-handed: sheathe the weapon while channeling
+            // or releasing, draw it again otherwise.
+            actor.set_sheathed(scene, casting || releasing);
+            actor.animate(scene, dt, clip);
         }
+        self.attack_rewind = false;
 
         // Combat (enemies, damage, health, death) is entirely server-authoritative
         // now — it arrives via snapshots below. All we own locally is the hit
@@ -1570,12 +1550,30 @@ impl Plugin for Game {
                             self.remote_health
                                 .insert(snap.id, (snap.health.current, snap.health.max));
                             self.remote_debuffs.insert(snap.id, snap.debuffs.clone());
-                            // Store the target; the per-frame lerp moves the node.
-                            self.remote_targets.insert(snap.id, pos);
-                            if !self.remotes.contains_key(&snap.id) {
-                                let h =
-                                    spawn_box(scene, pos, Vector3::new(0.8, 1.8, 0.8), snap.yaw);
-                                self.remotes.insert(snap.id, h);
+                            // Models are rooted at the feet; snapshots carry the
+                            // body centre (floor + PLAYER_FEET_OFFSET).
+                            let feet = pos - Vector3::new(0.0, terrain::PLAYER_FEET_OFFSET, 0.0);
+                            if let Some(actor) = self.remotes.get_mut(&snap.id) {
+                                // Store the target; the per-frame follow moves the node.
+                                actor.target = feet;
+                            } else {
+                                // Clients send yaw 0 (world-space move_dir), so
+                                // remotes face their motion instead (yaw None).
+                                let mut actor = match self.models.for_class(snap.class) {
+                                    Some(m) => {
+                                        let mut a = Actor::spawn(scene, m, feet, 0.0, 1.0);
+                                        if let Some(w) = self.models.weapon_for_class(snap.class) {
+                                            a.attach_weapon(scene, w);
+                                        }
+                                        a
+                                    }
+                                    None => Actor::from_node(
+                                        spawn_box(scene, pos, Vector3::new(0.8, 1.8, 0.8), 0.0),
+                                        feet,
+                                    ),
+                                };
+                                actor.target_yaw = None;
+                                self.remotes.insert(snap.id, actor);
                                 fyrox::core::log::Log::info(format!(
                                     "[net] spawned avatar for player {}",
                                     snap.id
@@ -1592,8 +1590,10 @@ impl Plugin for Game {
                             live_enemies.insert(en.id);
                             self.enemy_kind.insert(en.id, en.kind);
                             // Damage dealt = drop in HP vs the last snapshot.
+                            let mut was_hit = false;
                             if let Some(&(old_cur, _)) = self.enemy_health.get(&en.id) {
                                 if en.health.current < old_cur {
+                                    was_hit = true;
                                     *enemy_damage.entry(en.id).or_insert(0) +=
                                         old_cur - en.health.current;
                                 }
@@ -1602,29 +1602,38 @@ impl Plugin for Game {
                                 .insert(en.id, (en.health.current, en.health.max));
                             self.enemy_debuffs.insert(en.id, en.debuffs.clone());
                             let pos = Vector3::new(en.position.x, en.position.y, en.position.z);
-                            let ksz = base * en.kind.scale();
-                            let node = *self.server_enemies.entry(en.id).or_insert_with(|| {
-                                if en.kind == proto::EnemyKind::Dummy {
-                                    spawn_cylinder(scene, pos, ksz, en.yaw, en.kind.color())
-                                } else {
-                                    spawn_colored_box(scene, pos, ksz, en.yaw, en.kind.color())
+                            let ks = en.kind.scale();
+                            // Models are rooted at the feet; the server seats
+                            // enemies at floor + PLAYER_FEET_OFFSET.
+                            let feet = pos - Vector3::new(0.0, terrain::PLAYER_FEET_OFFSET, 0.0);
+                            let models = &self.models;
+                            let actor = self.server_enemies.entry(en.id).or_insert_with(|| {
+                                match models.for_enemy(en.kind) {
+                                    Some((m, base_scale)) => {
+                                        Actor::spawn(scene, m, feet, en.yaw, base_scale * ks)
+                                    }
+                                    None => Actor::from_node(
+                                        spawn_colored_box(scene, pos, base * ks, en.yaw, en.kind.color()),
+                                        feet,
+                                    ),
                                 }
                             });
-                            let scale = if en.winding_up { ksz * 1.3 } else { ksz };
-                            let t = scene.graph[node].local_transform_mut();
-                            t.set_position(pos);
-                            t.set_rotation(UnitQuaternion::from_axis_angle(
-                                &Vector3::y_axis(),
-                                en.yaw,
-                            ));
-                            t.set_scale(scale);
+                            actor.target = feet;
+                            actor.target_yaw = Some(en.yaw);
+                            // Telegraph: swing on wind-up (melee or boss slam);
+                            // flinch when hit while not mid-swing.
+                            if en.winding_up && !actor.one_shot_active() {
+                                actor.trigger(actors::ATTACK, 1.0);
+                            } else if was_hit && !actor.one_shot_active() {
+                                actor.trigger(actors::HIT, 0.33);
+                            }
                         }
                         // Drop enemies the server no longer reports (killed/despawned).
-                        self.server_enemies.retain(|id, node| {
+                        self.server_enemies.retain(|id, actor| {
                             if live_enemies.contains(id) {
                                 true
                             } else {
-                                scene.graph.remove_node(*node);
+                                scene.graph.remove_node(actor.root);
                                 false
                             }
                         });
@@ -1636,20 +1645,31 @@ impl Plugin for Game {
                         let mut live_loot = std::collections::HashSet::new();
                         for l in &loot {
                             live_loot.insert(l.id);
-                            let pos = Vector3::new(l.position.x, l.position.y + 0.4, l.position.z);
-                            let (size, color) = match l.kind {
+                            // Drops sit on the floor (snapshot = body centre height).
+                            let pos = Vector3::new(
+                                l.position.x,
+                                l.position.y - terrain::PLAYER_FEET_OFFSET,
+                                l.position.z,
+                            );
+                            let (model, size, color) = match l.kind {
                                 proto::LootKind::Coins(_) => {
-                                    (Vector3::new(0.35, 0.35, 0.35), (235, 195, 70))
+                                    (&self.models.coins, Vector3::new(0.35, 0.35, 0.35), (235, 195, 70))
                                 }
                                 proto::LootKind::Potion(_) => {
-                                    (Vector3::new(0.35, 0.5, 0.35), (220, 80, 95))
+                                    (&self.models.potion, Vector3::new(0.35, 0.5, 0.35), (220, 80, 95))
                                 }
                             };
-                            let node = *self
-                                .loot_nodes
-                                .entry(l.id)
-                                .or_insert_with(|| spawn_colored_box(scene, pos, size, 0.0, color));
-                            scene.graph[node].local_transform_mut().set_position(pos);
+                            // Drops never move, so they're only placed on spawn.
+                            self.loot_nodes.entry(l.id).or_insert_with(|| match model {
+                                Some(m) => Actor::spawn(scene, m, pos, 0.0, 3.0).root,
+                                None => spawn_colored_box(
+                                    scene,
+                                    pos + Vector3::new(0.0, size.y * 0.5, 0.0),
+                                    size,
+                                    0.0,
+                                    color,
+                                ),
+                            });
                         }
                         self.loot_nodes.retain(|id, node| {
                             if live_loot.contains(id) {
@@ -1697,11 +1717,10 @@ impl Plugin for Game {
                         });
                     }
                     proto::ServerMessage::PlayerLeft { id } => {
-                        if let Some(h) = self.remotes.remove(&id) {
-                            scene.graph.remove_node(h);
+                        if let Some(actor) = self.remotes.remove(&id) {
+                            scene.graph.remove_node(actor.root);
                         }
                         self.remote_health.remove(&id);
-                        self.remote_targets.remove(&id);
                         self.remote_debuffs.remove(&id);
                         if let Some(h) = self.remote_debuff_icons.remove(&id) {
                             context
@@ -1728,21 +1747,25 @@ impl Plugin for Game {
                 }
             }
 
-            // Smoothly lerp each avatar toward its latest snapshot position
-            // (server ticks at 20Hz; this removes the teleport-between-ticks jitter).
-            let a = (dt * 12.0).min(1.0);
-            for (&pid, &h) in &self.remotes {
-                if let Some(&target) = self.remote_targets.get(&pid) {
-                    let cur = scene.graph[h].global_position();
-                    scene.graph[h]
-                        .local_transform_mut()
-                        .set_position(cur + (target - cur) * a);
-                }
+            // Smoothly follow each avatar's latest snapshot (server ticks at
+            // 20Hz; this removes the teleport-between-ticks jitter) and pick
+            // its clip from the measured motion.
+            for (pid, actor) in self.remotes.iter_mut() {
+                actor.follow(scene, dt);
+                let dead = self.remote_health.get(pid).is_some_and(|&(cur, _)| cur <= 0);
+                let clip = if dead { actors::DEATH } else { actor.locomotion(false) };
+                actor.animate(scene, dt, clip);
+            }
+            for (eid, actor) in self.server_enemies.iter_mut() {
+                actor.follow(scene, dt);
+                let fast = self.enemy_kind.get(eid) == Some(&proto::EnemyKind::Runner);
+                let clip = actor.locomotion(fast);
+                actor.animate(scene, dt, clip);
             }
 
             // Project each remote avatar's head to screen for its HP bar.
-            for (&pid, &h) in &self.remotes {
-                let head = scene.graph[h].global_position() + Vector3::new(0.0, 2.2, 0.0);
+            for (&pid, actor) in &self.remotes {
+                let head = scene.graph[actor.root].global_position() + Vector3::new(0.0, 2.3, 0.0);
                 let sp = scene.graph[self.camera]
                     .cast::<Camera>()
                     .and_then(|cam| cam.project(head, screen_size));
@@ -1752,10 +1775,10 @@ impl Plugin for Game {
 
             // Project each enemy's head to screen for its HP bar, and spawn a
             // floating damage number there if it was just hit.
-            for (&eid, &h) in &self.server_enemies {
+            for (&eid, actor) in &self.server_enemies {
                 // Just above the body top (bodies scale with kind — bosses are big).
                 let ks = self.enemy_kind.get(&eid).map_or(1.0, |k| k.scale());
-                let head = scene.graph[h].global_position() + Vector3::new(0.0, 0.7 + 0.9 * ks, 0.0);
+                let head = scene.graph[actor.root].global_position() + Vector3::new(0.0, 0.5 + 1.8 * ks, 0.0);
                 let sp = scene.graph[self.camera]
                     .cast::<Camera>()
                     .and_then(|cam| cam.project(head, screen_size));
@@ -1798,8 +1821,8 @@ impl Plugin for Game {
                             heal_col,
                         ));
                     }
-                } else if let Some(&h) = self.remotes.get(&target) {
-                    let head = scene.graph[h].global_position() + Vector3::new(0.0, 1.8, 0.0);
+                } else if let Some(actor) = self.remotes.get(&target) {
+                    let head = scene.graph[actor.root].global_position() + Vector3::new(0.0, 2.7, 0.0);
                     if let Some(sp) = scene.graph[self.camera]
                         .cast::<Camera>()
                         .and_then(|cam| cam.project(head, screen_size))

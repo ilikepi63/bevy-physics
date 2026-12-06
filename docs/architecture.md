@@ -44,6 +44,7 @@ show hit feedback ◀─CombatEvent─ broadcast drained events
 | Per-player server state | `server/src/user/mod.rs` |
 | Fyrox client (all) | `fyrox-client/game/src/lib.rs` |
 | Fyrox client transport | `fyrox-client/game/src/net.rs` |
+| Fyrox character models + animation | `fyrox-client/game/src/actors.rs` (assets: `scripts/build_characters.py`) |
 | Legacy Bevy client | `client/src/*` |
 
 ## Build matrix

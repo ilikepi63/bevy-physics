@@ -15,7 +15,7 @@ per-frame · `on_os_event` input · `on_ui_message` no-op. Runtime state lives o
 - Terrain mesh from `terrain::height` (100×100) + procedural grass texture; flat
   ambient + a sun. *(Triangles wound faces-up or the flat ground backface-culls.)*
 - Props: a box per `obstacles::props()` (+ abbey/well).
-- Character `data/character.glb`; its `AnimationPlayer` is cached.
+- Local character = the male base body (all classes) via `actors.rs`.
 - Orbit follow-camera. Helpers: `spawn_box`, `spawn_colored_box` (+
   `solid_color_material`, a 1×1 diffuse texture).
 
@@ -65,13 +65,14 @@ so it resolves from APK assets on Android); neither = offline. Each `update` whe
    `PlayerLeft`→drop that remote; `Announcement`→6 s centre banner (boss kills).
 
 **Rendering from snapshots:** own player → health/xp/level/gold/quest to HUD
-(position stays predicted); remotes → lerped box avatars + HP bars; enemies →
-`spawn_colored_box` sized `base·kind.scale()` tinted `kind.color()`, ×1.3 while
-`winding_up` (melee wind-up or boss slam telegraph), HP bar `kind.name()` at
-`0.7+0.9·scale` above the body (bosses: bigger orange `[BOSS] name` label), HP
-diffs → floating numbers; projectiles →
-small boxes; loot → small boxes (amber coins / pink potions). World-anchored UI
-via `Camera::project`.
+(position stays predicted); remotes → male-body `Actor`s that follow the
+snapshot (face their motion — clients send yaw 0) + HP bars; enemies → model
+`Actor`s by kind (Grunt/Runner = Puglin, Dummy = dummy prop, Brute + bosses =
+Imp) scaled `base·kind.scale()`, facing `en.yaw`, HP bar `kind.name()` at
+`0.5+1.8·scale` above the feet (bosses: bigger orange `[BOSS] name` label), HP
+diffs → floating numbers; projectiles → small boxes; loot → coin-pile / potion
+props on the floor. Snapshot Y is body centre, so models (rooted at the feet)
+sit at `y − PLAYER_FEET_OFFSET`. World-anchored UI via `Camera::project`.
 
 ## HUD & floating numbers
 fyrox-ui text: instructions, live status, crosshair `+`, cast bar, player HP bar
@@ -90,14 +91,31 @@ goes exactly where the crosshair points.
 ## Abilities / animation
 `request_ability`: instant → `pending_ability` now; cast-time (slot 0 = 2 s) →
 start cast bar, send slot on completion (fireball leaves at bar end). R queues a
-`MELEE` packet + swing anim. Animation priority cast > release > attack > run >
-idle by clip-name substring; **cast/release clips are placeholders** pending real
-indices.
+`MELEE` packet + swing anim.
+
+**Models (`actors.rs`):** Quaternius Universal Base Characters + Bestiary
+monsters + Fantasy Props, all built by `scripts/build_characters.py` (Blender
+headless) into `data/characters/*.glb` / `data/props/*.glb`. Every character
+shares the UE-mannequin skeleton, so the same Universal Animation Library clips
+are baked into each GLB by name. `Actor` = instance root + its own
+`AnimationPlayer` (found in the instance subtree); `animate(base)` enables one
+clip (one-shot `trigger(clip, secs)` overrides it); `follow` smooths replicated
+actors toward their 20 Hz target and measures speed for run/idle.
+Local priority: death > cast (`Spell_Simple_Idle_Loop`) > release
+(`Spell_Simple_Shoot`) > attack (`Sword_Attack` @1.5×) > air (`Jump_Loop`) >
+run (`Jog_Fwd_Loop`) > idle. Enemies: `winding_up` → attack, HP drop → `Hit_Chest`,
+Runners sprint. **Weapons:** `Actor::attach_weapon` instantiates the class
+weapon (`data/props/sword.glb`, all classes for now) and links it to a bone
+socket — `hand_r` (drawn) or `spine_03` (sheathed across the back); socket
+offsets are glTF joint-space TRS fitted in Blender against the rest pose.
+`set_sheathed` re-links between them: the local player sheathes while
+casting/releasing; remotes keep it drawn. To add a clip: add it to `CLIPS` in the script + a const in
+`actors.rs`, re-run the script.
 
 ## Offline
 Removed — the client won't play without a server (see Touch controls → No offline mode).
 
 ## Constants
 `MOVE_SPEED 7 · JUMP_IMPULSE 7 · GRAVITY −19.62 · CAM_DISTANCE 7 · CAM_HEIGHT 2 ·
-LOOK_SENS 0.005 · ATTACK_LEN 1.8 · CAST_RELEASE_LEN 1.0 · cast_time(0)=2.0 ·
+LOOK_SENS 0.005 · ATTACK_LEN 1.0 · CAST_RELEASE_LEN 0.5 · cast_time(0)=2.0 ·
 FLOAT_LIFETIME 1.0 · FLOAT_RISE 55`.
