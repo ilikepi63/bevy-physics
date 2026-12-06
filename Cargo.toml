@@ -3,12 +3,13 @@ resolver = "2"
 members = [
     "client",
     "common",
-    "server",
 ]
-# The Fyrox migration spike is its own isolated workspace (keeps its rapier deps
-# away from the vendored `rapier3d` patch below).
+# These are their own isolated workspaces so their rapier deps stay away from the
+# vendored `rapier3d` patch below (a Bevy-specific glam fork). The Fyrox spike
+# ships its own rapier; the server picks a clean upstream rapier for map physics.
 exclude = [
     "fyrox-client",
+    "server",
 ]
 
 [workspace.package]

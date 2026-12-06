@@ -129,20 +129,7 @@ fn handle_client_message(
     msg: ClientMessage,
 ) {
     match msg {
-        ClientMessage::Hello {
-            protocol,
-            name,
-            class,
-        } => {
-            if protocol != PROTOCOL_VERSION {
-                let _ = socket.send_to(
-                    &encode(&ServerMessage::Rejected {
-                        reason: format!("protocol mismatch (server {PROTOCOL_VERSION})"),
-                    }),
-                    src,
-                );
-                return;
-            }
+        ClientMessage::Hello { name, class } => {
             // Re-Hello from a known address is idempotent.
             let id = *conns.addr_to_id.entry(src).or_insert_with(|| {
                 let id = conns.next_id;

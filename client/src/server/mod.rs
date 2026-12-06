@@ -93,7 +93,6 @@ fn connect(addr: &str) -> std::io::Result<NetLink> {
     let name = std::env::var("BEVYMMO_NAME").unwrap_or_else(|_| "Adventurer".into());
     socket
         .send(&proto::encode(&proto::ClientMessage::Hello {
-            protocol: proto::PROTOCOL_VERSION,
             name,
             class,
         }))
@@ -166,12 +165,14 @@ fn send_input(
     }
 
     let yaw = dir.forward.x.atan2(dir.forward.z);
-    let ability_slot = if keys.just_pressed(KeyCode::Digit1) {
-        Some(0)
+    // Legacy Bevy client (superseded by fyrox-client): map the number keys to
+    // spell ids directly, since the protocol now casts by spell, not slot.
+    let ability_id = if keys.just_pressed(KeyCode::Digit1) {
+        Some(proto::Ability::FIREBALL.id)
     } else if keys.just_pressed(KeyCode::Digit2) {
-        Some(1)
+        Some(proto::Ability::FROST_NOVA.id)
     } else if keys.just_pressed(KeyCode::Digit3) {
-        Some(2)
+        Some(proto::Ability::HEAL.id)
     } else {
         None
     };
@@ -182,7 +183,7 @@ fn send_input(
         move_dir: mv,
         yaw,
         buttons: proto::Buttons::default(),
-        ability_slot,
+        ability_id,
         aim_point: Some(proto::Vec3::new(
             transform.translation.x + dir.forward.x * 20.0,
             transform.translation.y,

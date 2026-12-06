@@ -10,18 +10,26 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod map;
 pub mod obstacles;
 pub mod terrain;
 
-/// Bumped whenever the wire format changes so mismatched builds fail fast.
-/// v2 added server-authoritative enemies to the world snapshot.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// XP required to reach the *next* level from `level` (level starts at 1).
+pub fn xp_for_next_level(level: u32) -> u32 {
+    level * 100
+}
 /// Authoritative simulation rate (ticks per second).
 pub const SERVER_TICK_HZ: u32 = 20;
 /// Rate at which the client streams inputs to the server.
 pub const CLIENT_INPUT_HZ: u32 = 30;
 /// Default UDP port the server listens on.
 pub const DEFAULT_PORT: u16 = 5555;
+
+/// Player spawn point (X, Z) inside the map structure. The server is
+/// authoritative for spawning; the client uses this for its offline/sandbox
+/// drop-in so the two never drift. Ground height is resolved per-side.
+pub const SPAWN_X: f32 = 60.0;
+pub const SPAWN_Z: f32 = -75.0;
 
 /// A network-assigned identifier for a connected player.
 pub type PlayerId = u32;
@@ -263,6 +271,43 @@ impl Ability {
         id: 9, name: "Power Word: Shield", kind: AbilityKind::Shield,
         cost: 35, cooldown: 8.0, cast_time: 0.0, power: 80, range: 30.0,
     };
+    /// A frontal melee strike — damages everything in a horizontal cone in front
+    /// of the caster (aimed at the crosshair direction).
+    pub const STRIKE: Ability = Ability {
+        id: 10, name: "Strike", kind: AbilityKind::Cone,
+        cost: 15, cooldown: 3.0, cast_time: 0.0, power: 30, range: 6.0,
+    };
+    /// A universal basic melee swing (bound to the MELEE button, not a hotbar
+    /// slot) — a short frontal cone every class can throw for free.
+    pub const BASIC_MELEE: Ability = Ability {
+        id: 100, name: "Melee", kind: AbilityKind::Cone,
+        cost: 0, cooldown: 0.5, cast_time: 0.0, power: 20, range: 3.5,
+    };
+
+    /// Every player-castable spell, in spellbook order. Excludes BASIC_MELEE
+    /// (that's the free swing, not a hotbar-assignable spell). Both sides use
+    /// this to resolve a hotbar's spell id → the shared ability definition, so
+    /// any spell can sit in any slot without a class/slot lookup.
+    pub const ALL: [Ability; 10] = [
+        Self::CHARGE,
+        Self::SHIELD_SLAM,
+        Self::WHIRLWIND,
+        Self::FIREBALL,
+        Self::BLINK,
+        Self::FROST_NOVA,
+        Self::SMITE,
+        Self::HEAL,
+        Self::SHIELD,
+        Self::STRIKE,
+    ];
+
+    /// Resolve a spell id to its definition (any of `ALL`, plus BASIC_MELEE).
+    pub fn by_id(id: u8) -> Option<Ability> {
+        if id == Self::BASIC_MELEE.id {
+            return Some(Self::BASIC_MELEE);
+        }
+        Self::ALL.iter().copied().find(|a| a.id == id)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -278,6 +323,8 @@ impl Buttons {
     pub const DODGE: u8 = 1 << 1;
     pub const AIM: u8 = 1 << 2;
     pub const SPRINT: u8 = 1 << 3;
+    /// Basic melee swing (server edge-triggers a frontal cone).
+    pub const MELEE: u8 = 1 << 4;
 
     pub fn is_set(self, flag: u8) -> bool {
         self.0 & flag != 0
@@ -302,10 +349,52 @@ pub struct InputCommand {
     /// Facing yaw in radians.
     pub yaw: f32,
     pub buttons: Buttons,
-    /// Hotbar slot (0..3) the player triggered this frame, if any.
-    pub ability_slot: Option<u8>,
+    /// Spell id (see `Ability::by_id`) the player triggered this frame, if any.
+    /// The client resolves its hotbar slot → the assigned spell id before
+    /// sending, so the server never needs to know the client's hotbar layout.
+    pub ability_id: Option<u8>,
     /// World-space aim point for ground-targeted / projectile abilities.
     pub aim_point: Option<Vec3>,
+}
+
+// ---------------------------------------------------------------------------
+// Debuffs (status effects)
+// ---------------------------------------------------------------------------
+
+/// A negative status effect applied to an entity. Server-authoritative; the
+/// active set is replicated per entity so the client can draw status icons.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebuffKind {
+    /// Fireball's after-effect: fire damage-over-time.
+    Burn,
+}
+
+impl DebuffKind {
+    /// Damage applied per tick (one tick per second).
+    pub fn dps(self) -> i32 {
+        match self {
+            DebuffKind::Burn => 5,
+        }
+    }
+    /// Total duration in seconds.
+    pub fn duration(self) -> f32 {
+        match self {
+            DebuffKind::Burn => 3.0,
+        }
+    }
+    /// Icon colour (RGB) the client tints the status square with.
+    pub fn color(self) -> (u8, u8, u8) {
+        match self {
+            DebuffKind::Burn => (255, 120, 30),
+        }
+    }
+}
+
+/// A replicated active debuff (kind + seconds remaining), for status icons.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Debuff {
+    pub kind: DebuffKind,
+    pub remaining: f32,
 }
 
 // ---------------------------------------------------------------------------
@@ -313,7 +402,7 @@ pub struct InputCommand {
 // ---------------------------------------------------------------------------
 
 /// The replicated state of one player in a world snapshot.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct PlayerSnapshot {
     pub id: PlayerId,
     pub position: Vec3,
@@ -321,23 +410,253 @@ pub struct PlayerSnapshot {
     pub yaw: f32,
     pub health: Health,
     pub class: Class,
+    /// Current secondary resource (mana/rage/energy). Max is derived from
+    /// `class.resource_max()`. Server-authoritative; used for the HUD bar and the
+    /// client-side cost pre-check.
+    pub resource: i32,
+    /// Progression (server-authoritative): accumulated XP toward the next level,
+    /// current level (starts at 1), and gold looted from kills.
+    pub xp: u32,
+    pub level: u32,
+    pub gold: u32,
+    /// The player's active kill-quest progress.
+    pub quest: QuestSnapshot,
     /// Last input `seq` the server has processed for this player (for
     /// client-side reconciliation).
     pub last_processed_input: u32,
+    /// Active debuffs (status effects) on this player, for the client's icons.
+    pub debuffs: Vec<Debuff>,
+}
+
+/// A category of mob. Stats live here so client + server agree on one source of
+/// truth (server uses them authoritatively; client uses scale/colour/name).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EnemyKind {
+    /// Baseline melee mob.
+    Grunt,
+    /// Fast + fragile.
+    Runner,
+    /// Slow + tanky + hits hard.
+    Brute,
+    /// Stationary, harmless practice target — high HP, regenerates when left
+    /// alone. Used to test combat feedback (damage/heal numbers).
+    Dummy,
+    /// Dungeon boss 1 — guards the north side room off the first corridor.
+    GateWarden,
+    /// Dungeon boss 2 — lord of the great western hall. Enrages when low.
+    BoneColossus,
+    /// Dungeon boss 3 (final) — holds the arena. Enrages and summons adds.
+    HollowKing,
+}
+
+/// A boss's periodic ground slam: every `interval` s it winds up for `windup` s
+/// (telegraphed via `EnemySnapshot::winding_up`), then hits every living player
+/// within `radius` m for `damage`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BossSlam {
+    pub interval: f32,
+    pub windup: f32,
+    pub radius: f32,
+    pub damage: i32,
+}
+
+impl EnemyKind {
+    pub fn max_health(self) -> i32 {
+        match self {
+            EnemyKind::Grunt => 30,
+            EnemyKind::Runner => 18,
+            EnemyKind::Brute => 60,
+            EnemyKind::Dummy => 2000,
+            EnemyKind::GateWarden => 450,
+            EnemyKind::BoneColossus => 800,
+            EnemyKind::HollowKing => 1300,
+        }
+    }
+    pub fn speed(self) -> f32 {
+        match self {
+            EnemyKind::Grunt => 3.5,
+            EnemyKind::Runner => 5.5,
+            EnemyKind::Brute => 2.4,
+            EnemyKind::Dummy => 0.0,
+            EnemyKind::GateWarden => 3.0,
+            EnemyKind::BoneColossus => 2.6,
+            EnemyKind::HollowKing => 3.4,
+        }
+    }
+    pub fn damage(self) -> i32 {
+        match self {
+            EnemyKind::Grunt => 8,
+            EnemyKind::Runner => 5,
+            EnemyKind::Brute => 16,
+            EnemyKind::Dummy => 0,
+            EnemyKind::GateWarden => 18,
+            EnemyKind::BoneColossus => 24,
+            EnemyKind::HollowKing => 30,
+        }
+    }
+    pub fn xp_reward(self) -> u32 {
+        match self {
+            EnemyKind::Grunt => 25,
+            EnemyKind::Runner => 18,
+            EnemyKind::Brute => 60,
+            EnemyKind::Dummy => 0,
+            EnemyKind::GateWarden => 300,
+            EnemyKind::BoneColossus => 500,
+            EnemyKind::HollowKing => 900,
+        }
+    }
+    pub fn gold_reward(self) -> u32 {
+        match self {
+            EnemyKind::Grunt => 5,
+            EnemyKind::Runner => 4,
+            EnemyKind::Brute => 14,
+            EnemyKind::Dummy => 0,
+            EnemyKind::GateWarden => 80,
+            EnemyKind::BoneColossus => 140,
+            EnemyKind::HollowKing => 250,
+        }
+    }
+    /// Body-size multiplier for rendering.
+    pub fn scale(self) -> f32 {
+        match self {
+            EnemyKind::Grunt => 1.0,
+            EnemyKind::Runner => 0.8,
+            EnemyKind::Brute => 1.5,
+            EnemyKind::Dummy => 1.2,
+            EnemyKind::GateWarden => 2.2,
+            EnemyKind::BoneColossus => 2.7,
+            EnemyKind::HollowKing => 3.1,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            EnemyKind::Grunt => "Grunt",
+            EnemyKind::Runner => "Runner",
+            EnemyKind::Brute => "Brute",
+            EnemyKind::Dummy => "Training Dummy",
+            EnemyKind::GateWarden => "Gorrak the Gate Warden",
+            EnemyKind::BoneColossus => "The Bone Colossus",
+            EnemyKind::HollowKing => "Vael, the Hollow King",
+        }
+    }
+    /// Diffuse colour (RGB) the client tints the body with.
+    pub fn color(self) -> (u8, u8, u8) {
+        match self {
+            EnemyKind::Grunt => (185, 95, 85),
+            EnemyKind::Runner => (90, 165, 95),
+            EnemyKind::Brute => (150, 80, 175),
+            EnemyKind::Dummy => (200, 190, 120),
+            EnemyKind::GateWarden => (200, 120, 40),
+            EnemyKind::BoneColossus => (225, 220, 200),
+            EnemyKind::HollowKing => (70, 40, 120),
+        }
+    }
+    /// The three dungeon bosses (in progression order) — the dungeon objective.
+    pub const BOSSES: [EnemyKind; 3] =
+        [EnemyKind::GateWarden, EnemyKind::BoneColossus, EnemyKind::HollowKing];
+    pub fn is_boss(self) -> bool {
+        Self::BOSSES.contains(&self)
+    }
+    /// Seconds before a slain enemy of this kind respawns at home.
+    pub fn respawn_time(self) -> f32 {
+        if self.is_boss() {
+            90.0
+        } else {
+            20.0
+        }
+    }
+    /// Distance at which this kind notices a player (line of sight required).
+    /// Damage pulls it from any range regardless.
+    pub fn aggro_range(self) -> f32 {
+        if self.is_boss() {
+            28.0
+        } else {
+            20.0
+        }
+    }
+    /// How far it may be pulled from home (or chase a target) before evading
+    /// back. It keeps its HP — evading never heals.
+    pub fn leash_range(self) -> f32 {
+        if self.is_boss() {
+            50.0
+        } else {
+            40.0
+        }
+    }
+    /// Boss ground slam, if this kind has one.
+    pub fn slam(self) -> Option<BossSlam> {
+        match self {
+            EnemyKind::GateWarden => Some(BossSlam { interval: 9.0, windup: 1.2, radius: 6.0, damage: 22 }),
+            EnemyKind::BoneColossus => Some(BossSlam { interval: 7.0, windup: 1.0, radius: 7.0, damage: 30 }),
+            EnemyKind::HollowKing => Some(BossSlam { interval: 6.0, windup: 1.0, radius: 8.0, damage: 36 }),
+            _ => None,
+        }
+    }
+    /// HP fraction below which this kind enrages (faster moves, attacks and
+    /// slams), if it does.
+    pub fn enrage_below(self) -> Option<f32> {
+        match self {
+            EnemyKind::BoneColossus => Some(0.3),
+            EnemyKind::HollowKing => Some(0.4),
+            _ => None,
+        }
+    }
+    /// HP fraction at which this kind summons adds (once per engagement).
+    pub fn summon_below(self) -> Option<f32> {
+        match self {
+            EnemyKind::HollowKing => Some(0.6),
+            _ => None,
+        }
+    }
 }
 
 /// The replicated state of one server-controlled enemy (mob). Enemies live in
 /// their own id space, kept in a separate list from players so the two never
 /// collide on the wire.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct EnemySnapshot {
     pub id: u32,
+    pub kind: EnemyKind,
     pub position: Vec3,
     pub yaw: f32,
     pub health: Health,
     /// True while the enemy is winding up a melee strike — the client uses this
     /// to telegraph the incoming hit (e.g. a lunge / scale pulse).
     pub winding_up: bool,
+    /// Active debuffs (status effects) on this enemy, for the client's icons.
+    pub debuffs: Vec<Debuff>,
+}
+
+/// A dropped, pick-up-able reward sitting in the world.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LootKind {
+    /// A coin pile worth this much gold.
+    Coins(u32),
+    /// A potion that heals this much on pickup.
+    Potion(i32),
+}
+
+/// The replicated state of one loot drop.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct LootSnapshot {
+    pub id: u32,
+    pub position: Vec3,
+    pub kind: LootKind,
+}
+
+/// A player's single active kill-quest.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuestSnapshot {
+    /// Kills required.
+    pub target: u32,
+    /// Kills so far.
+    pub progress: u32,
+    /// True once the target has been reached (reward already granted).
+    pub completed: bool,
+    /// Dungeon objective: how many of the `EnemyKind::BOSSES` this player has
+    /// helped slay (each counted once), out of `bosses_total`.
+    pub bosses_slain: u32,
+    pub bosses_total: u32,
 }
 
 /// The replicated state of one in-flight projectile.
@@ -356,8 +675,8 @@ pub struct ProjectileSnapshot {
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub enum ClientMessage {
-    /// First packet a client sends; negotiates protocol + picks a class.
-    Hello { protocol: u32, name: String, class: Class },
+    /// First packet a client sends; picks a name + class.
+    Hello { name: String, class: Class },
     /// A streamed input frame.
     Input(InputCommand),
     /// Round-trip latency probe.
@@ -378,6 +697,7 @@ pub enum ServerMessage {
         players: Vec<PlayerSnapshot>,
         enemies: Vec<EnemySnapshot>,
         projectiles: Vec<ProjectileSnapshot>,
+        loot: Vec<LootSnapshot>,
     },
     /// Someone joined / left (so clients can spawn / despawn avatars promptly).
     PlayerJoined { id: PlayerId, name: String, class: Class },
@@ -390,6 +710,8 @@ pub enum ServerMessage {
         amount: i32,
         healing: bool,
     },
+    /// A server-wide notice for the HUD banner (e.g. a boss kill).
+    Announcement { text: String },
     Pong(u32),
 }
 
@@ -414,7 +736,6 @@ mod tests {
     #[test]
     fn message_roundtrips() {
         let msg = ClientMessage::Hello {
-            protocol: PROTOCOL_VERSION,
             name: "Arthas".into(),
             class: Class::Warrior,
         };
@@ -434,16 +755,35 @@ mod tests {
                 yaw: 0.5,
                 health: Health::new(180),
                 class: Class::Warrior,
+                xp: 40,
+                level: 2,
+                gold: 15,
+                resource: 60,
+                quest: QuestSnapshot {
+                    target: 5,
+                    progress: 2,
+                    completed: false,
+                    bosses_slain: 1,
+                    bosses_total: 3,
+                },
                 last_processed_input: 7,
+                debuffs: vec![],
             }],
             enemies: vec![EnemySnapshot {
                 id: 1,
+                kind: EnemyKind::HollowKing,
                 position: Vec3::new(4.0, 0.0, 5.0),
                 yaw: 1.2,
                 health: Health::new(30),
                 winding_up: true,
+                debuffs: vec![],
             }],
             projectiles: vec![],
+            loot: vec![LootSnapshot {
+                id: 1,
+                position: Vec3::new(2.0, 0.0, 2.0),
+                kind: LootKind::Coins(5),
+            }],
         };
         let bytes = encode(&msg);
         let back: ServerMessage = decode(&bytes).unwrap();

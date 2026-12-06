@@ -1,0 +1,3 @@
+# Game server to connect to (host:port). Empty/missing = offline.
+# BEVYMMO_SERVER overrides this on desktop.
+192.168.178.105:5555

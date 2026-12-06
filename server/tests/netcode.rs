@@ -40,7 +40,6 @@ fn client_connects_and_moves() {
     // Handshake.
     client
         .send(&encode(&ClientMessage::Hello {
-            protocol: PROTOCOL_VERSION,
             name: "Tester".into(),
             class: Class::Mage,
         }))

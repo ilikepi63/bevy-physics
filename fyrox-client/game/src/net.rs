@@ -6,7 +6,7 @@
 use std::net::UdpSocket;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bevy_physics_common as proto;
 
@@ -16,8 +16,13 @@ pub struct NetLink {
     pub from_net: Arc<Mutex<Receiver<proto::ServerMessage>>>,
 }
 
-/// Spin up the socket thread and return the channel link. Opt-in via the
-/// `BEVYMMO_SERVER` env var (e.g. `127.0.0.1:5555`).
+/// Without a packet from the server for this long, re-send `Hello` (handles a
+/// lost first Hello, a server started after the client, and server restarts —
+/// re-Hello is idempotent server-side).
+const HELLO_RETRY: Duration = Duration::from_secs(1);
+
+/// Spin up the socket thread and return the channel link. The address comes
+/// from `BEVYMMO_SERVER` or the bundled `data/server.txt` (see `game.rs`).
 pub fn connect(addr: &str) -> std::io::Result<NetLink> {
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     socket.connect(addr)?;
@@ -32,20 +37,23 @@ pub fn connect(addr: &str) -> std::io::Result<NetLink> {
         _ => proto::Class::Mage,
     };
     let name = std::env::var("BEVYMMO_NAME").unwrap_or_else(|_| "Adventurer".into());
-    socket
-        .send(&proto::encode(&proto::ClientMessage::Hello {
-            protocol: proto::PROTOCOL_VERSION,
-            name,
-            class,
-        }))
-        .ok();
+    let hello = proto::encode(&proto::ClientMessage::Hello { name, class });
 
     std::thread::spawn(move || {
-        let mut buf = [0u8; 2048];
+        // Max UDP payload: big snapshots (40+ enemies) exceed a few KB.
+        let mut buf = vec![0u8; 65_536];
+        let mut last_rx: Option<Instant> = None;
+        let mut last_hello: Option<Instant> = None;
         loop {
+            let quiet = last_rx.is_none_or(|t| t.elapsed() > HELLO_RETRY);
+            if quiet && last_hello.is_none_or(|t| t.elapsed() > HELLO_RETRY) {
+                let _ = socket.send(&hello);
+                last_hello = Some(Instant::now());
+            }
             loop {
                 match socket.recv(&mut buf) {
                     Ok(n) => {
+                        last_rx = Some(Instant::now());
                         if let Some(msg) = proto::decode::<proto::ServerMessage>(&buf[..n]) {
                             if from_net_tx.send(msg).is_err() {
                                 return;
