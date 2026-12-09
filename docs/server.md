@@ -7,12 +7,15 @@ unit-testable without sockets. Per-player state in `src/user/mod.rs`; entry in
 `src/world/dungeon.rs`.
 
 ## Transport (`run_server`)
-Loop: (1) drain all UDP `ClientMessage`s → `handle_client_message`; (2) fixed-
+Loop (renet over netcode/UDP, unsecure): (1) pump renet; connect/disconnect
+events (a disconnect or timeout → `remove_player` + `PlayerLeft`); per client
+drain the unreliable channel (`Input` → `set_input`) and the reliable one
+(`Hello` → `add_player` + `Welcome` + `FullState` + `PlayerJoined`;
+`BeginCast`/`ReleaseCast` → `queue_action`; `RequestDiffs` → resend from the
+feed's history or `FullState`); (2) fixed-
 timestep — accumulate real time, `world.step(1/20)` per whole tick (accumulator
-capped 0.25 s); (3) broadcast `snapshot()` + drained `CombatEvent`s to every
-address; (4) `sleep(tick/4)`. `Connections` maps `SocketAddr↔PlayerId`.
-`handle_client_message` = the handshake (Hello→version→add_player+Welcome+
-PlayerJoined; Input→set_input; Ping→Pong; Goodbye→remove_player+PlayerLeft).
+capped 0.25 s); (3) for each client `ClientFeed::update(world_state())` → send a
+`Diff` only if its view changed; broadcast drained events; (4) sleep 4 ms.
 
 ## `World`
 ```rust
@@ -30,16 +33,31 @@ struct World { tick, players: HashMap<PlayerId,ServerPlayer>,
 stranded the server on curbs the client walks over) and 50° max climb.
 `line_of_sight(a,b)` = segment raycast (enemy aggro).
 
-**`set_input`** (immediate, for snappy combat): store input; `MELEE` edge →
-`try_melee`; `ability_slot` → `try_cast`.
+**`set_input`**: store the latest movement. **`queue_action`** / **`apply_actions`**
+(first thing in `step`, arrival order): `BeginCast` → check alive/not
+stunned/cooldown/cost, set `casting = (spell, 0)`; `ReleaseCast{aim}` → instant
+spells fire; cast-time spells need a matching cast with ≥ `cast_time − 0.2 s`
+elapsed. Casting timers run in `step`; death/stun cancel them.
 
-**`try_cast`**: validate slot/cooldown/cost, pay, then by `AbilityKind` —
-Projectile→spawn toward `aim_point`; MeleeAoe/Cone/Dash→`apply_area_damage`;
-Heal→lowest ally in range; Shield→absorb. *(Ignores `cast_time`; the client
-gates casts and only sends the slot when its bar completes.)*
+**Statuses (`world/status.rs`):** each player/enemy has a `Statuses`
+(`apply`, `tick` → HoT/DoT ticks, `move_mult`, `stunned`,
+`damage_taken_mult`/`damage_dealt_mult`, `mitigate` = DamageTaken scaling then
+absorb). Wired into: player movement speed, enemy chase speed, stun (no
+casting/melee for players; enemies freeze and drop telegraphs), all incoming
+damage (`take_damage`/`take_hit`), outgoing ability/projectile/enemy damage, and
+the per-second tick step (player ticks emit `CombatEvent` with the applying
+ability id). Abilities apply `ability.status` to everything they land on.
 
-**`try_melee`**: `melee_cd`-gated free swing; `apply_area_damage` with
-`BASIC_MELEE` as a frontal cone toward `aim_point`.
+**`try_cast(spell_id, SpellStats, aim)`**: the player's resolved spell (or
+`basic_melee` for id 0); validate cooldown/cost, pay, then by `SpellKind` —
+Projectile → spawn carrying a `Payload` (records `origin` + `spawn_time`; stops
+on the first ally it has something for, or enemy); Area/Cone →
+`apply_payload_area` (cone = `half_angle` toward the aim); Movement → sweep the
+capsule `range` toward the aim, then a 3 m area at the landing. Landing:
+`land_on_enemy` (per-type damage through `resistance` + Defense, debuffs,
+aggro) / `land_on_player` (heal + `CombatEvent`, buffs). Spellbook edits:
+`set_specialization` / `save_spell` / `delete_spell` → reply `Spellbook` or
+`SpellRejected`.
 
 **`apply_area_damage`**: hits non-source living players (shield-absorb
 `take_damage` + `CombatEvent`) and living enemies (`apply_damage` + records
@@ -52,8 +70,8 @@ gates casts and only sends the slot when its bar completes.)*
    `obstacles::resolve` → seat Y; tick cooldowns + `melee_cd`; regen resource
    (Mana+12/Energy+20/Rage−4 per s).
 3. **Enemies** (collect `enemy_hits`, `kills`, `summons`): dead → credit
-   `last_attacker` into `kills` once, `kind.respawn_time()` (mobs 20s, bosses
-   90s) then `reset_encounter` at `home`. Alive: past `kind.leash_range()` (40/50)
+   `last_attacker` into `kills` once; dead enemies are then removed for good
+   (**no respawn** — a cleared dungeon stays cleared). Alive: past `kind.leash_range()` (40/50)
    from home → **evading** (drops target, walks home, ignores players;
    `end_fight` on arrival resets boss timers/summons but **keeps HP** — pulls
    never heal; snaps home if wedged on geometry). Any damage goes through
@@ -70,8 +88,7 @@ gates casts and only sends the slot when its bar completes.)*
    `interval`s (when within radius+4) root for `windup`s (telegraphed via
    `winding_up`) then hit every living player within `radius`; `enrage_below`
    → speed ×1.4, attack/slam interval ×0.65; `summon_below` (Hollow King, 60%)
-   → once per engagement spawn 3 transient Runner adds (removed on death, not
-   respawned).
+   → once per engagement spawn 3 transient Runner adds.
 4. Apply `enemy_hits` → players `take_damage`.
 5. Apply `kills` (killer, kind, pos): bosses → `credit_boss_kill` (killer +
    players within `BOSS_CREDIT_RADIUS`(40) set the boss bit in `boss_mask`; all
@@ -87,11 +104,11 @@ gates casts and only sends the slot when its bar completes.)*
    (Area damage also adds body reach, `(scale−1)·0.5`, so big bosses are hittable.)
 
 **`grant_reward(xp,gold)`**: add both, then while `xp≥level*100` roll a level
-(`level++`, `max HP +=15`, full-heal). **Death/respawn**: both players & enemies
-count down then reset at `home` full; when you die the pack disengages and
-walks home (still damaged — no corpse-camping, no free heal).
+(`level++`, `max HP +=15`, full-heal). **Death/respawn**: players count down then reset at `home` full (enemies
+don't respawn); when you die the pack disengages and walks home (still
+damaged — no corpse-camping, no free heal).
 
-**`snapshot()`** filters dead enemies; **`drain_events()`** takes CombatEvents
+**`world_state()`** (quantized; filters dead enemies; projectiles as origin/velocity/spawn_time); **`drain_events()`** takes CombatEvents
 + Announcements.
 
 ## Content — the dungeon (`dungeon.rs`, `spawn_enemies()`)
@@ -107,7 +124,7 @@ Gate Warden** @20,−95) → great west hall (**The Bone Colossus** @−48,−38
 
 ## Tests
 `player_moves_forward`, `player_pushed_out_of_building`, `fireball_damages_enemy`,
-`cooldown_blocks_recast`, `enemy_attacks_player`, `ability_damages_enemy`,
+`spells_recast_without_cooldown`, `slain_enemy_does_not_respawn`, `enemy_attacks_player`, `ability_damages_enemy`,
 `enemy_leashes_home_without_healing`, `attacked_enemy_pulls_onto_attacker_from_beyond_aggro`, `dead_player_respawns_at_home`,
 `killing_enemy_grants_xp_quest_and_loot`, `loot_pickup_awards_gold`,
 `xp_rolls_into_levels`, `melee_button_hits_enemy_in_front`, dungeon/boss:

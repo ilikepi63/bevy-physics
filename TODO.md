@@ -2,7 +2,10 @@
 
 From the code review on 2026-12-06, most important first.
 
-## 1. Remove players who stop talking (server)
+## 1. ~~Remove players who stop talking (server)~~ — done: renet connection
+timeouts remove silent clients (2026-12-06).
+
+### (original note)
 The server only drops a player on a clean `Goodbye`. A client that crashes,
 loses Wi-Fi or is killed by Android stays in the world forever as a ghost.
 - Track the last packet time per connection in `server/src/lib.rs`.

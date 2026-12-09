@@ -21,4 +21,6 @@ serde = { version = "1", features = ["derive"] }
 bincode = "1"
 bevy-physics-common = { path = "../common" }
 rapier3d = "0.22"                                              # pin: upstream, clean glam
+renet = "2.0.1"
+renet_netcode = "2.0.1"
 gltf = { version = "1.4", default-features = false, features = ["import", "utils"] }

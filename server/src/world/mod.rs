@@ -4,8 +4,10 @@ use bevy_physics_common::*;
 
 pub(crate) mod dungeon;
 mod physics;
+pub mod status;
 
-use crate::user::{ActiveDebuff, ServerPlayer};
+use crate::user::ServerPlayer;
+use status::Statuses;
 use crate::ServerProjectile;
 
 const MOVE_SPEED: f32 = 7.0;
@@ -66,12 +68,10 @@ struct ServerEnemy {
     attack_cd: f32,
     /// Wind-up countdown before a queued strike lands (0 = not winding up).
     windup: f32,
-    /// Respawn countdown while dead (0 = alive).
-    respawn: f32,
     /// The player who most recently damaged this enemy — gets the kill reward.
     last_attacker: Option<PlayerId>,
-    /// Active debuffs (DoTs etc.) currently affecting this enemy.
-    debuffs: Vec<ActiveDebuff>,
+    /// Active buffs/debuffs (DoTs, slows, stuns, ...).
+    statuses: Statuses,
     /// The player it's fighting (sticky until death / leash).
     target: Option<PlayerId>,
     /// Damaged since the last AI tick by this player: pulls the enemy onto
@@ -84,7 +84,7 @@ struct ServerEnemy {
     slam_windup: f32,
     /// Boss has already summoned its adds this engagement.
     summoned: bool,
-    /// A summoned add: removed on death instead of respawning.
+    /// A summoned add (boss summons only while none are alive).
     transient: bool,
 }
 
@@ -99,9 +99,8 @@ impl ServerEnemy {
             health: Health::new(kind.max_health()),
             attack_cd: 0.0,
             windup: 0.0,
-            respawn: 0.0,
             last_attacker: None,
-            debuffs: Vec::new(),
+            statuses: Statuses::default(),
             target: None,
             provoked_by: None,
             evading: false,
@@ -112,7 +111,7 @@ impl ServerEnemy {
         }
     }
 
-    /// Fresh spawn: full health and no fight state (on respawn).
+    /// Fresh spawn: full health and no fight state.
     fn reset_encounter(&mut self) {
         self.health = Health::new(self.kind.max_health());
         self.end_fight();
@@ -129,13 +128,15 @@ impl ServerEnemy {
         self.evading = false;
         self.target = None;
         self.provoked_by = None;
-        self.debuffs.clear();
+        self.statuses.clear();
     }
 
     /// Take a hit from `source`: credits them for the kill and pulls the enemy
     /// onto them.
-    fn take_hit(&mut self, damage: i32, source: PlayerId) {
-        self.health.apply_damage(damage);
+    fn take_hit(&mut self, ty: PowerType, damage: i32, source: PlayerId) {
+        let damage = (damage as f32 * self.kind.resistance(ty)).round() as i32;
+        let (_, to_health) = self.statuses.mitigate(ty, damage);
+        self.health.apply_damage(to_health);
         self.last_attacker = Some(source);
         self.provoked_by = Some(source);
     }
@@ -199,51 +200,54 @@ fn ground_below(x: f32, z: f32, from_y: f32) -> f32 {
         + terrain::PLAYER_FEET_OFFSET
 }
 
-/// Apply (or refresh, if already present) a debuff on an entity's debuff list.
-fn apply_debuff(debuffs: &mut Vec<ActiveDebuff>, kind: DebuffKind, source: PlayerId) {
-    if let Some(d) = debuffs.iter_mut().find(|d| d.kind == kind) {
-        d.remaining = kind.duration();
-        d.tick_accum = 0.0;
-        d.source = source;
-    } else {
-        debuffs.push(ActiveDebuff {
-            kind,
-            remaining: kind.duration(),
-            tick_accum: 0.0,
-            source,
-        });
+
+/// A cast spell on its way to its targets (carried by projectiles).
+#[derive(Debug, Clone)]
+pub struct Payload {
+    pub caster: PlayerId,
+    pub spell_id: u8,
+    pub spell: SpellStats,
+    /// The caster's outgoing damage multiplier at release.
+    pub dealt_mult: f32,
+}
+
+/// Radius of a Movement spell's effect where it lands.
+const MOVEMENT_IMPACT_RADIUS: f32 = 3.0;
+
+/// Damage (per type, through resistances/defense) + debuffs from `payload` on
+/// an enemy, crediting the caster.
+fn land_on_enemy(payload: &Payload, enemy: &mut ServerEnemy, now: f64) {
+    for &(ty, amount) in &payload.spell.damage {
+        let dealt = (amount as f32 * payload.dealt_mult).round() as i32;
+        enemy.take_hit(ty, dealt, payload.caster);
+    }
+    for effect in &payload.spell.enemy_effects {
+        enemy.statuses.apply(effect, Some(payload.caster), payload.spell_id, now);
+    }
+    if payload.spell.hits_enemies() {
+        enemy.provoked_by = Some(payload.caster);
+        enemy.last_attacker = Some(payload.caster);
     }
 }
 
-/// Advance DoT debuffs by `dt`, returning each `(damage, source)` tick that
-/// fired this step (one per whole second). Expired debuffs are removed.
-fn tick_debuffs(debuffs: &mut Vec<ActiveDebuff>, dt: f32) -> Vec<(i32, PlayerId)> {
-    let mut ticks = Vec::new();
-    for d in debuffs.iter_mut() {
-        d.remaining -= dt;
-        d.tick_accum += dt;
-        while d.tick_accum >= 1.0 {
-            d.tick_accum -= 1.0;
-            ticks.push((d.kind.dps(), d.source));
-        }
-    }
-    debuffs.retain(|d| d.remaining > 0.0);
-    ticks
+/// A queued player action, applied at the start of the next tick (actions
+/// from every client are batched and applied in arrival order).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Action {
+    BeginCast { spell_id: u8 },
+    ReleaseCast { spell_id: u8, aim: Vec3 },
 }
 
-/// The replicated view of an entity's debuffs.
-fn debuff_snapshot(debuffs: &[ActiveDebuff]) -> Vec<Debuff> {
-    debuffs
-        .iter()
-        .map(|d| Debuff {
-            kind: d.kind,
-            remaining: d.remaining,
-        })
-        .collect()
-}
+/// Slack on the cast-time check, so network jitter between `BeginCast` and
+/// `ReleaseCast` doesn't reject a legitimate cast.
+const CAST_TOLERANCE: f32 = 0.2;
 
 pub struct World {
-    pub tick: Tick,
+    pub tick: u64,
+    /// Server clock (seconds of simulated time).
+    pub time: f64,
+    /// Actions queued since the last tick, in arrival order.
+    actions: Vec<(PlayerId, Action)>,
     players: HashMap<PlayerId, ServerPlayer>,
     enemies: Vec<ServerEnemy>,
     loot: Vec<ServerLoot>,
@@ -320,6 +324,8 @@ impl World {
     pub fn new() -> Self {
         Self {
             tick: 0,
+            time: 0.0,
+            actions: Vec::new(),
             players: HashMap::new(),
             enemies: spawn_enemies(),
             next_enemy_id: 10_000,
@@ -358,244 +364,245 @@ impl World {
         self.players.remove(&id);
     }
 
-    /// Record the latest input for a player. Movement is applied on `step`;
-    /// ability triggers are resolved immediately for snappy combat.
+    /// Record the latest movement input for a player (applied on `step`).
     pub fn set_input(&mut self, id: PlayerId, input: InputCommand) {
-        let melee_edge = {
-            let Some(player) = self.players.get_mut(&id) else {
-                return;
-            };
-            player.yaw = input.yaw;
+        if let Some(player) = self.players.get_mut(&id) {
             player.latest_input = input;
-            player.last_processed_input = input.seq;
-            // Rising edge of the MELEE button = one fresh swing.
-            let held = input.buttons.is_set(Buttons::MELEE);
-            let edge = held && !player.melee_held;
-            player.melee_held = held;
-            edge
-        };
-
-        if let Some(ability_id) = input.ability_id {
-            self.try_cast(id, ability_id, input.aim_point);
-        }
-        if melee_edge {
-            self.try_melee(id, input.aim_point);
         }
     }
 
-    /// A free basic melee swing: a short frontal cone toward the aim point,
-    /// gated by a small cooldown. Reuses the shared area-damage path so it hits
-    /// enemies (crediting the kill) and players alike.
-    fn try_melee(&mut self, id: PlayerId, aim: Option<Vec3>) {
-        let (pos, yaw, ready) = {
-            let Some(p) = self.players.get(&id) else {
-                return;
-            };
-            if p.health.is_dead() {
-                return;
+    /// Queue an action; it's applied at the start of the next `step`.
+    pub fn queue_action(&mut self, id: PlayerId, action: Action) {
+        self.actions.push((id, action));
+    }
+
+    /// Apply queued actions in arrival order, each validated against the state
+    /// at that moment (so e.g. a cast from a player killed earlier in the batch
+    /// is rejected).
+    pub fn apply_actions(&mut self) {
+        for (id, action) in std::mem::take(&mut self.actions) {
+            match action {
+                Action::BeginCast { spell_id } => self.begin_cast(id, spell_id),
+                Action::ReleaseCast { spell_id, aim } => self.release_cast(id, spell_id, aim),
             }
-            (p.position, p.yaw, p.melee_cd <= 0.0)
+        }
+    }
+
+    /// Start a cast-time spell: checked now (alive, not stunned, off cooldown,
+    /// affordable); cost is paid on release.
+    fn begin_cast(&mut self, id: PlayerId, spell_id: u8) {
+        let Some(p) = self.players.get_mut(&id) else {
+            return;
         };
-        if !ready {
+        let Some(spell) = p.spell(spell_id) else {
+            return;
+        };
+        if spell.cast_time <= 0.0
+            || p.health.is_dead()
+            || p.statuses.stunned()
+            || p.cooldowns.get(&spell_id).copied().unwrap_or(0.0) > 0.0
+            || p.resource < spell.cost
+        {
             return;
         }
-        if let Some(p) = self.players.get_mut(&id) {
-            p.melee_cd = Ability::BASIC_MELEE.cooldown;
-        }
-        let facing = match aim {
-            Some(target) => target.sub(pos).normalized(),
-            None => {
-                let (sin, cos) = yaw.sin_cos();
-                Vec3::new(sin, 0.0, cos).normalized()
-            }
-        };
-        self.apply_area_damage(
-            id,
-            pos,
-            Ability::BASIC_MELEE.range,
-            Some(facing),
-            Ability::BASIC_MELEE,
-        );
+        p.casting = Some((spell_id, 0.0));
     }
 
-    fn try_cast(&mut self, caster_id: PlayerId, ability_id: u8, aim: Option<Vec3>) {
-        // Resolve the spell id the client sent to its shared definition. Any
-        // spell can be cast from any hotbar slot — the server validates the
-        // spell itself (cooldown + cost), not a slot/class mapping.
-        let Some(ability) = Ability::by_id(ability_id) else {
-            return; // unknown spell id
+    /// The spell goes off toward `aim`. Instant spells fire right away; a
+    /// cast-time spell needs a matching `BeginCast` that has run its cast time.
+    fn release_cast(&mut self, id: PlayerId, spell_id: u8, aim: Vec3) {
+        let Some(p) = self.players.get_mut(&id) else {
+            return;
         };
-        let (yaw, pos, ready, resource) = {
+        let Some(spell) = p.spell(spell_id) else {
+            return;
+        };
+        if p.health.is_dead() || p.statuses.stunned() {
+            return;
+        }
+        if spell.cast_time > 0.0 {
+            match p.casting {
+                Some((s, elapsed)) if s == spell_id && elapsed + CAST_TOLERANCE >= spell.cast_time => {
+                    p.casting = None;
+                }
+                _ => return, // no cast started, wrong spell, or released too early
+            }
+        }
+        self.try_cast(id, spell_id, spell, aim);
+    }
+
+    /// Spellbook changes from the client. Returns the reply to send it (the
+    /// updated spellbook, or why the change was refused).
+    pub fn set_specialization(&mut self, id: PlayerId, spec: Specialization) -> Option<ServerMessage> {
+        let p = self.players.get_mut(&id)?;
+        Some(match p.set_specialization(spec) {
+            Ok(()) => p.spellbook(),
+            Err(reason) => ServerMessage::SpellRejected { reason },
+        })
+    }
+
+    pub fn save_spell(&mut self, id: PlayerId, spell_id: Option<u8>, design: SpellDesign) -> Option<ServerMessage> {
+        let p = self.players.get_mut(&id)?;
+        Some(match p.save_spell(spell_id, design) {
+            Ok(_) => p.spellbook(),
+            Err(reason) => ServerMessage::SpellRejected { reason },
+        })
+    }
+
+    pub fn delete_spell(&mut self, id: PlayerId, spell_id: u8) -> Option<ServerMessage> {
+        let p = self.players.get_mut(&id)?;
+        p.delete_spell(spell_id);
+        Some(p.spellbook())
+    }
+
+    pub fn spellbook(&self, id: PlayerId) -> Option<ServerMessage> {
+        self.players.get(&id).map(|p| p.spellbook())
+    }
+
+    fn try_cast(&mut self, caster_id: PlayerId, spell_id: u8, spell: SpellStats, aim: Vec3) {
+        let (pos, ready, resource, dealt_mult) = {
             let Some(p) = self.players.get(&caster_id) else {
                 return;
             };
             (
-                p.yaw,
                 p.position,
-                p.cooldowns.get(&ability_id).copied().unwrap_or(0.0) <= 0.0,
+                p.cooldowns.get(&spell_id).copied().unwrap_or(0.0) <= 0.0,
                 p.resource,
+                p.statuses.damage_dealt_mult(),
             )
         };
-        if !ready || resource < ability.cost {
+        if !ready || resource < spell.cost {
             return; // on cooldown or not enough resource — server rejects it
         }
-
-        // Pay costs / start cooldown.
         if let Some(p) = self.players.get_mut(&caster_id) {
-            p.resource -= ability.cost;
-            p.cooldowns.insert(ability_id, ability.cooldown);
+            p.resource -= spell.cost;
+            p.cooldowns.insert(spell_id, spell.cooldown);
         }
 
-        let (sin, cos) = yaw.sin_cos();
-        let facing = Vec3::new(sin, 0.0, cos).normalized();
-        // The client streams yaw=0 (movement is world-space), so `facing` alone
-        // is useless for aimed abilities. Derive a horizontal aim direction from
-        // the crosshair aim point; fall back to `facing` when there's no aim.
-        let aim_dir = match aim {
-            Some(t) => {
-                let d = Vec3::new(t.x - pos.x, 0.0, t.z - pos.z);
-                if d.length() > 0.001 {
-                    d.normalized()
-                } else {
-                    facing
-                }
-            }
-            None => facing,
+        // Horizontal direction toward the aim point (cones, movement); +Z if
+        // the aim is right on top of us.
+        let flat = Vec3::new(aim.x - pos.x, 0.0, aim.z - pos.z);
+        let aim_dir = if flat.length() > 0.001 {
+            flat.normalized()
+        } else {
+            Vec3::new(0.0, 0.0, 1.0)
+        };
+        let payload = Payload {
+            caster: caster_id,
+            spell_id,
+            spell,
+            dealt_mult,
         };
 
-        match ability.kind {
-            AbilityKind::Projectile => {
-                let dir = match aim {
-                    Some(target) => target.sub(pos).normalized(),
-                    None => facing,
-                };
+        match payload.spell.kind {
+            SpellKind::Projectile => {
+                let origin = pos.add(Vec3::new(0.0, 1.2, 0.0));
+                let to_aim = aim.sub(origin);
+                let dir = if to_aim.length() > 0.001 { to_aim.normalized() } else { aim_dir };
                 let id = self.next_projectile_id;
                 self.next_projectile_id += 1;
+                let life = payload.spell.range / PROJECTILE_SPEED;
                 self.projectiles.push(ServerProjectile {
                     id,
                     owner: caster_id,
-                    position: pos.add(Vec3::new(0.0, 1.2, 0.0)),
+                    origin,
+                    spawn_time: self.time,
+                    position: origin,
                     velocity: dir.scale(PROJECTILE_SPEED),
-                    ability_id: ability.id,
-                    power: ability.power,
-                    life: ability.range / PROJECTILE_SPEED + 0.5,
+                    payload,
+                    life,
                 });
             }
-            AbilityKind::MeleeAoe => {
-                self.apply_area_damage(caster_id, pos, ability.range, None, ability);
+            SpellKind::Area => {
+                let r = payload.spell.range;
+                self.apply_payload_area(&payload, pos, r, None, true);
             }
-            AbilityKind::Cone => {
-                self.apply_area_damage(caster_id, pos, ability.range, Some(aim_dir), ability);
+            SpellKind::Cone => {
+                let r = payload.spell.range;
+                let half = payload.spell.half_angle;
+                self.apply_payload_area(&payload, pos, r, Some((aim_dir, half)), false);
             }
-            AbilityKind::Dash => {
-                // Sweep the character capsule toward the aim direction so the
-                // blink/charge stops at walls instead of teleporting through them
-                // (reuses the same collision resolver as normal movement).
-                let delta = aim_dir.scale(ability.range);
-                let (landing, _) =
-                    physics::move_character(pos, delta, obstacles::PLAYER_RADIUS, 0.5);
-                if let Some(p) = self.players.get_mut(&caster_id) {
+            SpellKind::Movement => {
+                // Sweep the character capsule toward the aim so it stops at
+                // walls, then the spell lands around where we end up.
+                let delta = aim_dir.scale(payload.spell.range);
+                let (landing, _) = physics::move_character(pos, delta, obstacles::PLAYER_RADIUS, 0.5);
+                let landing = {
+                    let p = self.players.get_mut(&caster_id).expect("caster exists");
                     p.position = landing;
                     clamp_to_world(&mut p.position);
-                }
-                if ability.power > 0 {
-                    let landing = self
-                        .players
-                        .get(&caster_id)
-                        .map(|p| p.position)
-                        .unwrap_or(pos);
-                    self.apply_area_damage(caster_id, landing, 3.0, None, ability);
-                }
-            }
-            AbilityKind::Heal => {
-                // Heal the most-hurt ally within range (self counts).
-                let target = self.lowest_health_in_range(pos, ability.range);
-                if let Some(tid) = target {
-                    if let Some(p) = self.players.get_mut(&tid) {
-                        p.health.apply_heal(ability.power);
-                    }
-                    self.events.push(ServerMessage::CombatEvent {
-                        source: caster_id,
-                        target: tid,
-                        ability_id: ability.id,
-                        amount: ability.power,
-                        healing: true,
-                    });
-                }
-            }
-            AbilityKind::Shield => {
-                if let Some(p) = self.players.get_mut(&caster_id) {
-                    p.shield = p.shield.max(ability.power);
-                }
-                self.events.push(ServerMessage::CombatEvent {
-                    source: caster_id,
-                    target: caster_id,
-                    ability_id: ability.id,
-                    amount: ability.power,
-                    healing: true,
-                });
+                    p.position
+                };
+                self.apply_payload_area(&payload, landing, MOVEMENT_IMPACT_RADIUS, None, true);
             }
         }
     }
 
-    fn apply_area_damage(
+    /// Land a spell on everything in a circle (or cone, `(dir, half_angle)`)
+    /// around `origin`: damage + debuffs on enemies, healing + buffs on allies
+    /// (the caster included when `include_caster`).
+    fn apply_payload_area(
         &mut self,
-        source: PlayerId,
+        payload: &Payload,
         origin: Vec3,
         range: f32,
-        cone_facing: Option<Vec3>,
-        ability: Ability,
+        cone: Option<(Vec3, f32)>,
+        include_caster: bool,
     ) {
-        let victims: Vec<PlayerId> = self
-            .players
-            .values()
-            .filter(|p| p.id != source && !p.health.is_dead())
-            .filter(|p| {
-                let to = p.position.sub(origin);
-                if to.length() > range {
-                    return false;
+        let in_shape = |pos: Vec3, reach: f32| -> bool {
+            let to = Vec3::new(pos.x - origin.x, 0.0, pos.z - origin.z);
+            if to.length() > range + reach {
+                return false;
+            }
+            match cone {
+                Some((dir, half)) if to.length() > 0.01 => {
+                    let d = to.normalized();
+                    d.x * dir.x + d.z * dir.z >= half.cos()
                 }
-                match cone_facing {
-                    // ~90° cone in front of the caster.
-                    Some(f) => {
-                        let d = to.normalized();
-                        d.x * f.x + d.y * f.y + d.z * f.z > 0.35
-                    }
-                    None => true,
-                }
-            })
-            .map(|p| p.id)
-            .collect();
-
-        for tid in victims {
-            let dealt = self
+                _ => true,
+            }
+        };
+        if payload.spell.hits_allies() {
+            let allies: Vec<PlayerId> = self
                 .players
-                .get_mut(&tid)
-                .map(|p| p.take_damage(ability.power))
-                .unwrap_or(0);
+                .values()
+                .filter(|p| !p.health.is_dead())
+                .filter(|p| p.id != payload.caster || include_caster)
+                .filter(|p| p.id == payload.caster || in_shape(p.position, 0.0))
+                .map(|p| p.id)
+                .collect();
+            for id in allies {
+                self.land_on_player(payload, id);
+            }
+        }
+        if payload.spell.hits_enemies() {
+            let now = self.time;
+            for enemy in self.enemies.iter_mut().filter(|e| !e.health.is_dead()) {
+                if in_shape(enemy.position, enemy.body_reach()) {
+                    land_on_enemy(payload, enemy, now);
+                }
+            }
+        }
+    }
+
+    /// Healing + buffs from `payload` on ally `id`.
+    fn land_on_player(&mut self, payload: &Payload, id: PlayerId) {
+        let now = self.time;
+        let Some(p) = self.players.get_mut(&id) else {
+            return;
+        };
+        if payload.spell.heal > 0 {
+            p.health.apply_heal(payload.spell.heal);
             self.events.push(ServerMessage::CombatEvent {
-                source,
-                target: tid,
-                ability_id: ability.id,
-                amount: dealt,
-                healing: false,
+                source: payload.caster,
+                target: id,
+                ability_id: payload.spell_id,
+                amount: payload.spell.heal,
+                healing: true,
             });
         }
-
-        // Enemies caught in the same area also take the hit. (Enemy deaths are
-        // reflected via the snapshot; CombatEvent only models player targets.)
-        for enemy in self.enemies.iter_mut().filter(|e| !e.health.is_dead()) {
-            let to = enemy.position.sub(origin);
-            if to.length() > range + enemy.body_reach() {
-                continue;
-            }
-            if let Some(f) = cone_facing {
-                let d = to.normalized();
-                if d.x * f.x + d.y * f.y + d.z * f.z <= 0.35 {
-                    continue;
-                }
-            }
-            enemy.take_hit(ability.power, source);
+        for effect in &payload.spell.ally_effects {
+            p.statuses.apply(effect, Some(payload.caster), payload.spell_id, now);
         }
     }
 
@@ -627,17 +634,14 @@ impl World {
         });
     }
 
-    fn lowest_health_in_range(&self, origin: Vec3, range: f32) -> Option<PlayerId> {
-        self.players
-            .values()
-            .filter(|p| p.position.distance(origin) <= range && !p.health.is_dead())
-            .min_by_key(|p| p.health.current)
-            .map(|p| p.id)
-    }
 
     /// Advance the whole simulation by `dt` seconds.
     pub fn step(&mut self, dt: f32) {
         self.tick += 1;
+        self.time += dt as f64;
+        let now = self.time;
+        // Batched actions from every client, in arrival order.
+        self.apply_actions();
 
         // Movement + cooldown/resource regen. (Disjoint field borrow: `obstacles`
         // and `players` are separate fields, so this is fine.)
@@ -652,22 +656,22 @@ impl World {
                 }
                 player.respawn -= dt;
                 player.velocity = Vec3::ZERO;
+                player.statuses.clear();
+                player.casting = None;
                 if player.respawn <= 0.0 {
                     player.position = player.home;
                     player.position.y = ground_at(player.position.x, player.position.z);
                     player.health = Health::new(player.class.base_health());
                     player.resource = player.class.resource_max();
-                    player.shield = 0;
                     player.respawn = 0.0;
                 }
                 continue;
             }
 
+            // World-space movement direction (the client resolves the camera).
             let m = player.latest_input.move_dir.clamp_unit();
-            let (sin, cos) = player.yaw.sin_cos();
-            // Convert camera-local stick input into world space.
-            let world = Vec3::new(m.x * cos + m.y * sin, 0.0, m.y * cos - m.x * sin);
-            player.velocity = world.scale(MOVE_SPEED);
+            let world = Vec3::new(m.x, 0.0, m.y);
+            player.velocity = world.scale(MOVE_SPEED * player.statuses.move_mult());
             // Resolve horizontal intent against the real map (walls/slopes/steps
             // slide the capsule); Y is re-snapped below while movement is still
             // kinematic and gravity-free (see plan: drop the manual snap once the
@@ -692,8 +696,11 @@ impl World {
                     *cd = (*cd - dt).max(0.0);
                 }
             }
-            if player.melee_cd > 0.0 {
-                player.melee_cd = (player.melee_cd - dt).max(0.0);
+            // An active cast runs its timer; a stun interrupts it.
+            if player.statuses.stunned() {
+                player.casting = None;
+            } else if let Some((_, elapsed)) = &mut player.casting {
+                *elapsed += dt;
             }
             let regen = match player.class.resource_kind() {
                 ResourceKind::Mana => 12.0,
@@ -734,25 +741,18 @@ impl World {
             .any(|e| e.transient && !e.health.is_dead());
         let eye = Vec3::new(0.0, 1.0, 0.0);
         for enemy in self.enemies.iter_mut() {
-            // Dead → award the killer once, then respawn at home after a delay
-            // (summoned adds are removed after the loop instead).
+            // Dead → credit the killer; the corpse is removed after the loop
+            // (enemies don't respawn — a cleared dungeon stays cleared).
             if enemy.health.is_dead() {
+                if let Some(killer) = enemy.last_attacker.take() {
+                    kills.push((killer, enemy.kind, enemy.position));
+                }
+                continue;
+            }
+            // Stunned: frozen in place, any telegraphed attack interrupted.
+            if enemy.statuses.stunned() {
                 enemy.windup = 0.0;
                 enemy.slam_windup = 0.0;
-                enemy.target = None;
-                if enemy.respawn <= 0.0 {
-                    // First frame dead: credit the last attacker with the kill.
-                    if let Some(killer) = enemy.last_attacker.take() {
-                        kills.push((killer, enemy.kind, enemy.position));
-                    }
-                    enemy.respawn = enemy.kind.respawn_time();
-                }
-                enemy.respawn -= dt;
-                if enemy.respawn <= 0.0 {
-                    enemy.position = enemy.home;
-                    enemy.reset_encounter();
-                    enemy.respawn = 0.0;
-                }
                 continue;
             }
 
@@ -805,7 +805,11 @@ impl World {
             }
 
             let enraged = enemy.enraged();
-            let speed = enemy.kind.speed() * if enraged { ENRAGE_SPEED } else { 1.0 };
+            let speed = enemy.kind.speed()
+                * if enraged { ENRAGE_SPEED } else { 1.0 }
+                * enemy.statuses.move_mult();
+            let dealt_mult = enemy.statuses.damage_dealt_mult();
+            let scale = |d: i32| (d as f32 * dealt_mult).round() as i32;
             let interval_mul = if enraged { ENRAGE_INTERVAL } else { 1.0 };
             let reach = enemy.body_reach();
             enemy.attack_cd -= dt;
@@ -829,7 +833,7 @@ impl World {
                         if enemy.slam_windup <= 0.0 {
                             for &(pid, ppos) in &targets {
                                 if dist_xz(ppos, enemy.position) <= slam.radius {
-                                    enemy_hits.push((pid, slam.damage));
+                                    enemy_hits.push((pid, scale(slam.damage)));
                                 }
                             }
                         }
@@ -856,7 +860,7 @@ impl World {
                     if enemy.windup > 0.0 {
                         enemy.windup -= dt;
                         if enemy.windup <= 0.0 {
-                            enemy_hits.push((tid, enemy.kind.damage()));
+                            enemy_hits.push((tid, scale(enemy.kind.damage())));
                         }
                     } else if enemy.attack_cd <= 0.0 {
                         enemy.windup = ENEMY_WINDUP;
@@ -890,9 +894,9 @@ impl World {
                 }
             }
         }
-        // Summoned adds die for good: drop dead ones (their kill was credited
+        // Enemies die for good: drop dead ones (their kill was credited
         // above), then spawn any new summons around their boss.
-        self.enemies.retain(|e| !(e.transient && e.health.is_dead()));
+        self.enemies.retain(|e| !e.health.is_dead());
         for at in summons {
             for i in 0..SUMMON_COUNT {
                 let a = i as f32 * std::f32::consts::TAU / SUMMON_COUNT as f32;
@@ -907,7 +911,7 @@ impl World {
         for (tid, dmg) in enemy_hits {
             if let Some(p) = self.players.get_mut(&tid) {
                 if !p.health.is_dead() {
-                    p.take_damage(dmg);
+                    p.take_damage(PowerType::Power, dmg); // enemy melee/slams are Power
                 }
             }
         }
@@ -986,36 +990,44 @@ impl World {
         }
         self.loot = kept;
 
-        // Damage-over-time debuffs (burn, ...): tick each entity's debuffs and
-        // apply the per-second damage. Player ticks emit a CombatEvent so the
-        // client shows a floating number; enemy ticks show via the HP diff.
-        let mut dot_events: Vec<(PlayerId, PlayerId, i32)> = Vec::new();
+        // Status effects: advance timers and apply HoT/DoT ticks. Player ticks
+        // emit a CombatEvent so the client shows a floating number; enemy ticks
+        // show via the HP diff.
+        let mut tick_events = Vec::new();
         for player in self.players.values_mut() {
             if player.health.is_dead() {
-                player.debuffs.clear();
+                player.statuses.clear();
                 continue;
             }
-            for (dmg, source) in tick_debuffs(&mut player.debuffs, dt) {
-                let dealt = player.take_damage(dmg);
-                dot_events.push((source, player.id, dealt));
+            for t in player.statuses.tick(dt, now) {
+                let amount = match t.ty {
+                    None => {
+                        player.health.apply_heal(t.amount);
+                        t.amount
+                    }
+                    Some(ty) => player.take_damage(ty, t.amount),
+                };
+                tick_events.push(ServerMessage::CombatEvent {
+                    source: t.source.unwrap_or(player.id),
+                    target: player.id,
+                    ability_id: t.spell_id,
+                    amount,
+                    healing: t.ty.is_none(),
+                });
             }
         }
-        for (source, target, dealt) in dot_events {
-            self.events.push(ServerMessage::CombatEvent {
-                source,
-                target,
-                ability_id: Ability::FIREBALL.id,
-                amount: dealt,
-                healing: false,
-            });
-        }
+        self.events.extend(tick_events);
         for enemy in self.enemies.iter_mut() {
             if enemy.health.is_dead() {
-                enemy.debuffs.clear();
+                enemy.statuses.clear();
                 continue;
             }
-            for (dmg, source) in tick_debuffs(&mut enemy.debuffs, dt) {
-                enemy.take_hit(dmg, source);
+            for t in enemy.statuses.tick(dt, now) {
+                match (t.ty, t.source) {
+                    (None, _) => enemy.health.apply_heal(t.amount),
+                    (Some(ty), Some(src)) => enemy.take_hit(ty, t.amount, src),
+                    (Some(_), None) => enemy.health.apply_damage(t.amount),
+                }
             }
         }
 
@@ -1026,57 +1038,34 @@ impl World {
             proj.position = proj.position.add(proj.velocity.scale(dt));
             proj.life -= dt;
 
-            let hit = self
-                .players
-                .values()
-                .filter(|p| p.id != proj.owner && !p.health.is_dead())
-                .find(|p| {
-                    p.position
-                        .add(Vec3::new(0.0, 1.0, 0.0))
-                        .distance(proj.position)
-                        <= PLAYER_HIT_RADIUS + 0.4
-                })
-                .map(|p| p.id);
-
-            if let Some(tid) = hit {
-                let dealt = if let Some(p) = self.players.get_mut(&tid) {
-                    let d = p.take_damage(proj.power);
-                    // Fireball leaves a burning DoT on the target.
-                    if proj.ability_id == Ability::FIREBALL.id {
-                        apply_debuff(&mut p.debuffs, DebuffKind::Burn, proj.owner);
-                    }
-                    d
-                } else {
-                    0
-                };
-                self.events.push(ServerMessage::CombatEvent {
-                    source: proj.owner,
-                    target: tid,
-                    ability_id: proj.ability_id,
-                    amount: dealt,
-                    healing: false,
-                });
-                continue; // projectile consumed
+            // Allies (other players) only stop a projectile that has
+            // something for them (healing/buffs); enemies only one that has
+            // damage/debuffs. The first thing it hits consumes it.
+            let ally_hit = if proj.payload.spell.hits_allies() {
+                self.players
+                    .values()
+                    .filter(|p| p.id != proj.owner && !p.health.is_dead())
+                    .find(|p| {
+                        p.position.add(Vec3::new(0.0, 1.0, 0.0)).distance(proj.position)
+                            <= PLAYER_HIT_RADIUS + 0.4
+                    })
+                    .map(|p| p.id)
+            } else {
+                None
+            };
+            if let Some(id) = ally_hit {
+                self.land_on_player(&proj.payload, id);
+                continue;
             }
-
-            // No player hit — did it strike an enemy?
-            let enemy_hit = self
-                .enemies
-                .iter_mut()
-                .filter(|e| !e.health.is_dead())
-                .find(|e| {
-                    e.position
-                        .add(Vec3::new(0.0, 1.0, 0.0))
-                        .distance(proj.position)
+            if proj.payload.spell.hits_enemies() {
+                let enemy_hit = self.enemies.iter_mut().filter(|e| !e.health.is_dead()).find(|e| {
+                    e.position.add(Vec3::new(0.0, 1.0, 0.0)).distance(proj.position)
                         <= ENEMY_HIT_RADIUS + 0.4 + e.body_reach()
                 });
-            if let Some(enemy) = enemy_hit {
-                enemy.take_hit(proj.power, proj.owner);
-                // Fireball leaves a burning DoT on the target.
-                if proj.ability_id == Ability::FIREBALL.id {
-                    apply_debuff(&mut enemy.debuffs, DebuffKind::Burn, proj.owner);
+                if let Some(enemy) = enemy_hit {
+                    land_on_enemy(&proj.payload, enemy, now);
+                    continue;
                 }
-                continue; // projectile consumed
             }
 
             if proj.life > 0.0 {
@@ -1086,18 +1075,19 @@ impl World {
         self.projectiles = survivors;
     }
 
-    /// Build a full snapshot of the world for this tick.
-    pub fn snapshot(&self) -> ServerMessage {
-        ServerMessage::Snapshot {
-            tick: self.tick,
+    /// The replicated view of the world. Positions/angles are quantized so
+    /// sub-centimetre jitter doesn't count as a change in the diffs.
+    pub fn world_state(&self) -> WorldState {
+        let qa = |a: f32| (a * 100.0).round() / 100.0;
+        let mut state = WorldState {
             players: self
                 .players
                 .values()
                 .map(|p| PlayerSnapshot {
                     id: p.id,
-                    position: p.position,
-                    velocity: p.velocity,
-                    yaw: p.yaw,
+                    position: p.position.quantized(),
+                    velocity: p.velocity.quantized(),
+                    yaw: qa(p.yaw),
                     health: p.health,
                     class: p.class,
                     resource: p.resource,
@@ -1111,8 +1101,7 @@ impl World {
                         bosses_slain: p.boss_mask.count_ones(),
                         bosses_total: EnemyKind::BOSSES.len() as u32,
                     },
-                    last_processed_input: p.last_processed_input,
-                    debuffs: debuff_snapshot(&p.debuffs),
+                    statuses: p.statuses.snapshot(),
                 })
                 .collect(),
             enemies: self
@@ -1122,11 +1111,11 @@ impl World {
                 .map(|e| EnemySnapshot {
                     id: e.id,
                     kind: e.kind,
-                    position: e.position,
-                    yaw: e.yaw,
+                    position: e.position.quantized(),
+                    yaw: qa(e.yaw),
                     health: e.health,
                     winding_up: e.windup > 0.0 || e.slam_windup > 0.0,
-                    debuffs: debuff_snapshot(&e.debuffs),
+                    statuses: e.statuses.snapshot(),
                 })
                 .collect(),
             loot: self
@@ -1134,7 +1123,7 @@ impl World {
                 .iter()
                 .map(|l| LootSnapshot {
                     id: l.id,
-                    position: l.position,
+                    position: l.position.quantized(),
                     kind: l.kind,
                 })
                 .collect(),
@@ -1144,12 +1133,15 @@ impl World {
                 .map(|p| ProjectileSnapshot {
                     id: p.id,
                     owner: p.owner,
-                    position: p.position,
+                    origin: p.origin,
                     velocity: p.velocity,
-                    ability_id: p.ability_id,
+                    spawn_time: p.spawn_time,
+                    power: p.payload.spell.primary(),
                 })
                 .collect(),
-        }
+        };
+        state.players.sort_by_key(|p| p.id); // HashMap order isn't stable
+        state
     }
 
     /// Take the combat events accumulated since the last drain.
@@ -1167,6 +1159,55 @@ fn clamp_to_world(p: &mut Vec3) {
 mod tests {
     use super::*;
 
+    const DT: f32 = 1.0 / SERVER_TICK_HZ as f32;
+
+    // Starter spellbook ids (`starter_spells` order).
+    const FIREBALL: u8 = 1; // Projectile + Fire
+    const FROST_NOVA: u8 = 2; // Area + Frost
+    const CLEAVE: u8 = 3; // Cone + Power
+    const HOLY_NOVA: u8 = 4; // Area + Holy
+    const CHARGE: u8 = 5; // Movement + Power
+    const GUARDIAN: u8 = 7; // Area + Defense
+    const WHIRLWIND: u8 = 8; // Area + Power
+
+    /// Cast spell `spell_id` at `aim` the way a client does: `BeginCast`, wait
+    /// out the cast time, then `ReleaseCast` (instants just release).
+    fn cast(world: &mut World, id: PlayerId, spell_id: u8, aim: Vec3) {
+        let cast_time = world.player(id).unwrap().spell(spell_id).map_or(0.0, |s| s.cast_time);
+        if cast_time > 0.0 {
+            world.queue_action(id, Action::BeginCast { spell_id });
+            world.apply_actions();
+            for _ in 0..(cast_time / DT).ceil() as usize {
+                world.step(DT);
+            }
+        }
+        world.queue_action(id, Action::ReleaseCast { spell_id, aim });
+        world.apply_actions();
+    }
+
+    /// A flat test world with no dungeon population and one player at the
+    /// origin; returns it and the origin.
+    fn arena(class: Class) -> (World, Vec3) {
+        let mut world = World::new();
+        world.enemies.clear();
+        world.add_player(1, "Caster".into(), class);
+        let o = Vec3::new(0.0, ground_at(0.0, 0.0), 0.0);
+        world.players.get_mut(&1).unwrap().position = o;
+        (world, o)
+    }
+
+    /// A passive target dummy of `kind` at (x, z); returns its index.
+    fn target_at(world: &mut World, kind: EnemyKind, x: f32, z: f32) -> usize {
+        let id = 900 + world.enemies.len() as u32;
+        world.enemies.push(ServerEnemy::new(id, kind, Vec3::new(x, ground_at(x, z), z)));
+        world.enemies.len() - 1
+    }
+
+    /// An aim point 5 m ahead (+Z) of a player.
+    fn ahead(world: &World, id: PlayerId) -> Vec3 {
+        world.player(id).unwrap().position.add(Vec3::new(0.0, 0.0, 5.0))
+    }
+
     /// A world seeded with the enemy camps (live spawning is disabled — see
     /// `spawn_enemies`), for the enemy-behaviour tests.
     fn world_with_enemies() -> World {
@@ -1182,8 +1223,7 @@ mod tests {
         let start = world.player(1).unwrap().position;
 
         let mut input = InputCommand::default();
-        input.move_dir = Vec2::new(0.0, 1.0); // full forward
-        input.yaw = 0.0;
+        input.move_dir = Vec2::new(0.0, 1.0); // full forward (+Z)
         world.set_input(1, input);
 
         for _ in 0..20 {
@@ -1218,144 +1258,213 @@ mod tests {
     }
 
     #[test]
-    fn strike_hits_cone_in_front_only() {
-        let mut world = World::new();
-        world.add_player(1, "A".into(), Class::Warrior);
-        world.add_player(2, "Front".into(), Class::Warrior);
-        world.add_player(3, "Behind".into(), Class::Warrior);
-
-        let o = Vec3::new(0.0, ground_at(0.0, 0.0), 0.0);
-        world.players.get_mut(&1).unwrap().position = o;
-        // Aim along +X: a target in front (+X) is in the cone; one behind (−X) is not.
-        world.players.get_mut(&2).unwrap().position = Vec3::new(4.0, o.y, 0.0);
-        world.players.get_mut(&3).unwrap().position = Vec3::new(-4.0, o.y, 0.0);
-        let (hp2, hp3) = (
-            world.player(2).unwrap().health.current,
-            world.player(3).unwrap().health.current,
-        );
-
-        let mut input = InputCommand::default();
-        input.ability_id = Some(Ability::STRIKE.id);
-        input.aim_point = Some(Vec3::new(10.0, o.y, 0.0)); // +X
-        world.set_input(1, input);
-
-        assert!(
-            world.player(2).unwrap().health.current < hp2,
-            "target in front of the strike cone should take damage"
-        );
-        assert_eq!(
-            world.player(3).unwrap().health.current,
-            hp3,
-            "target behind the caster should be unharmed"
-        );
+    fn cleave_hits_cone_in_front_only() {
+        let (mut world, o) = arena(Class::Warrior);
+        let front = target_at(&mut world, EnemyKind::Dummy, 4.0, 0.0);
+        let back = target_at(&mut world, EnemyKind::Dummy, -4.0, 0.0);
+        let hp = world.enemies[front].health.current;
+        cast(&mut world, 1, CLEAVE, Vec3::new(10.0, o.y, 0.0)); // aim +X
+        assert!(world.enemies[front].health.current < hp, "in front of the cone: hit");
+        assert_eq!(world.enemies[back].health.current, hp, "behind the caster: untouched");
     }
 
     #[test]
-    fn blink_moves_toward_aim() {
-        let mut world = World::new();
-        world.add_player(1, "A".into(), Class::Mage);
-        let o = Vec3::new(0.0, ground_at(0.0, 0.0), 0.0);
-        world.players.get_mut(&1).unwrap().position = o;
+    fn cone_width_is_tunable() {
+        let (mut world, o) = arena(Class::Warrior);
+        // 45° off the aim line, 4 m out: inside the default ±70° cone.
+        let side = target_at(&mut world, EnemyKind::Dummy, 2.83, 2.83);
+        let hp = world.enemies[side].health.current;
+        let mut narrow = SpellDesign::new(SpellKind::Cone, &[PowerType::Power]);
+        narrow.tuning.set(TuneStat::Width, -6); // ±25°, refunds 6 points
+        narrow.tuning.set(TuneStat::Instant, 6);
+        assert!(matches!(world.save_spell(1, None, narrow), Some(ServerMessage::Spellbook { .. })));
+        let narrow_id = *world.player(1).unwrap().spells.keys().last().unwrap();
+        cast(&mut world, 1, narrow_id, Vec3::new(10.0, o.y, 0.0));
+        assert_eq!(world.enemies[side].health.current, hp, "outside the narrow cone");
+        cast(&mut world, 1, CLEAVE, Vec3::new(10.0, o.y, 0.0));
+        assert!(world.enemies[side].health.current < hp, "inside the default cone");
+    }
 
-        let mut input = InputCommand::default();
-        input.ability_id = Some(Ability::BLINK.id);
-        input.aim_point = Some(Vec3::new(10.0, o.y, 0.0)); // aim +X
-        world.set_input(1, input);
-
+    #[test]
+    fn charge_moves_toward_aim() {
+        let (mut world, o) = arena(Class::Warrior);
+        let range = world.player(1).unwrap().spell(CHARGE).unwrap().range;
+        cast(&mut world, 1, CHARGE, Vec3::new(10.0, o.y, 0.0)); // aim +X
         let p = world.player(1).unwrap().position;
-        // Moved toward +X (aim direction), never backward, and never further than
-        // the blink range (collision sweep can only shorten it).
-        assert!(
-            p.x > 0.5 && p.x <= Ability::BLINK.range + 0.01,
-            "blink should move toward the aim, bounded by range (got x={})",
-            p.x
-        );
+        assert!(p.x > 0.5 && p.x <= range + 0.01, "moved toward the aim, bounded by range (x={})", p.x);
     }
 
     #[test]
-    fn fireball_applies_burn_dot() {
-        let mut world = World::new();
-        world.add_player(1, "Mage".into(), Class::Mage);
-        world.add_player(2, "Target".into(), Class::Warrior);
-        let o = Vec3::new(0.0, ground_at(0.0, 0.0), 0.0);
-        world.players.get_mut(&1).unwrap().position = o;
-        world.players.get_mut(&2).unwrap().position = Vec3::new(0.0, o.y, 10.0);
-        let start = world.player(2).unwrap().health.current;
+    fn fireball_burns_enemy() {
+        let (mut world, o) = arena(Class::Mage);
+        let t = target_at(&mut world, EnemyKind::Dummy, 0.0, 10.0);
+        let start = world.enemies[t].health.current;
+        let instant = world.player(1).unwrap().spell(FIREBALL).unwrap().total_damage();
+        cast(&mut world, 1, FIREBALL, Vec3::new(0.0, o.y + 1.0, 10.0));
+        let mut burned = false;
+        for _ in 0..100 {
+            world.step(DT);
+            burned |= world.enemies[t].statuses.has(StatusKind::Burn);
+        }
+        assert!(burned, "fireball should leave a burn");
+        let lost = start - world.enemies[t].health.current;
+        assert!(lost > instant, "burn adds damage beyond the hit (lost {lost}, hit {instant})");
+        assert!(!world.enemies[t].statuses.has(StatusKind::Burn), "burn expired");
+    }
 
-        let mut input = InputCommand::default();
-        input.ability_id = Some(Ability::FIREBALL.id);
-        input.aim_point = Some(Vec3::new(0.0, o.y + 1.0, 10.0));
-        world.set_input(1, input);
+    #[test]
+    fn frost_nova_slows_enemies() {
+        let (mut world, _) = arena(Class::Mage);
+        let t = target_at(&mut world, EnemyKind::Grunt, 2.0, 0.0);
+        cast(&mut world, 1, FROST_NOVA, Vec3::new(0.0, 0.0, 5.0));
+        assert!(world.enemies[t].statuses.has(StatusKind::Chilled));
+        assert!(world.enemies[t].statuses.move_mult() < 0.8, "chilled enemies are slowed");
+    }
 
-        // Travel + hit, then let the burn tick out (~4s total).
-        for _ in 0..80 {
+    #[test]
+    fn holy_nova_heals_nearby_allies_not_far_ones() {
+        let (mut world, o) = arena(Class::Priest);
+        world.add_player(2, "Near".into(), Class::Warrior);
+        world.add_player(3, "Far".into(), Class::Warrior);
+        world.players.get_mut(&2).unwrap().position = o.add(Vec3::new(2.0, 0.0, 0.0));
+        world.players.get_mut(&3).unwrap().position = o.add(Vec3::new(40.0, 0.0, 0.0));
+        for id in 1..=3 {
+            world.players.get_mut(&id).unwrap().health.apply_damage(50);
+        }
+        let hp = |w: &World, id| w.player(id).unwrap().health.current;
+        let (h1, h2, h3) = (hp(&world, 1), hp(&world, 2), hp(&world, 3));
+        cast(&mut world, 1, HOLY_NOVA, Vec3::new(0.0, 0.0, 5.0));
+        assert!(hp(&world, 1) > h1, "heals the caster");
+        assert!(hp(&world, 2) > h2, "heals an ally in the area");
+        assert_eq!(hp(&world, 3), h3, "doesn't reach a far ally");
+    }
+
+    #[test]
+    fn players_are_allies_damage_never_hits_them() {
+        let (mut world, o) = arena(Class::Warrior);
+        world.add_player(2, "Ally".into(), Class::Warrior);
+        world.players.get_mut(&2).unwrap().position = o.add(Vec3::new(2.0, 0.0, 0.0));
+        let hp = world.player(2).unwrap().health.current;
+        cast(&mut world, 1, WHIRLWIND, Vec3::new(0.0, 0.0, 5.0));
+        assert_eq!(world.player(2).unwrap().health.current, hp);
+    }
+
+    #[test]
+    fn guardian_aura_reduces_damage_taken() {
+        let (mut world, _) = arena(Class::Warrior);
+        cast(&mut world, 1, GUARDIAN, Vec3::new(0.0, 0.0, 5.0));
+        let p = world.players.get_mut(&1).unwrap();
+        assert!(p.statuses.has(StatusKind::Protected));
+        assert!(p.take_damage(PowerType::Fire, 100) < 100, "defense with no damage type covers all");
+    }
+
+    #[test]
+    fn enemy_resistances_are_per_type() {
+        let (mut world, _) = arena(Class::Warrior);
+        let t = target_at(&mut world, EnemyKind::BoneColossus, 30.0, 0.0);
+        let hp = world.enemies[t].health.current;
+        world.enemies[t].take_hit(PowerType::Bleeding, 100, 1);
+        assert_eq!(hp - world.enemies[t].health.current, 80, "resists bleeding");
+        let hp = world.enemies[t].health.current;
+        world.enemies[t].take_hit(PowerType::Fire, 100, 1);
+        assert_eq!(hp - world.enemies[t].health.current, 100, "fire hits in full");
+    }
+
+    #[test]
+    fn spellbook_validates_designs_and_specialization() {
+        let (mut world, _) = arena(Class::Mage);
+        let mut greedy = SpellDesign::new(SpellKind::Projectile, &[PowerType::Fire]);
+        greedy.tuning.set(TuneStat::Instant, 10);
+        greedy.tuning.set(TuneStat::CastTime, 4);
+        assert!(matches!(world.save_spell(1, None, greedy), Some(ServerMessage::SpellRejected { .. })));
+        // Move every point into Power: the Fire spells stop being castable.
+        let all_power = Specialization { points: [10, 0, 0, 0, 0, 0] };
+        assert!(matches!(world.set_specialization(1, all_power), Some(ServerMessage::Spellbook { .. })));
+        assert!(world.player(1).unwrap().spell(FIREBALL).is_none());
+        assert!(world.player(1).unwrap().spell(CLEAVE).is_some());
+        let too_many = Specialization { points: [10, 1, 0, 0, 0, 0] };
+        assert!(matches!(world.set_specialization(1, too_many), Some(ServerMessage::SpellRejected { .. })));
+    }
+
+    #[test]
+    fn cast_time_spell_needs_begin_and_full_cast() {
+        let (mut world, o) = arena(Class::Mage);
+        let aim = Vec3::new(0.0, o.y + 1.0, 10.0);
+        let release = Action::ReleaseCast { spell_id: FIREBALL, aim };
+        world.queue_action(1, release);
+        world.step(DT);
+        assert!(world.projectiles.is_empty(), "no release without a begin");
+        world.queue_action(1, Action::BeginCast { spell_id: FIREBALL });
+        for _ in 0..10 {
+            world.step(DT);
+        }
+        world.queue_action(1, release);
+        world.step(DT);
+        assert!(world.projectiles.is_empty(), "released too early");
+        world.queue_action(1, Action::BeginCast { spell_id: FIREBALL });
+        for _ in 0..20 {
+            world.step(DT);
+        }
+        world.queue_action(1, release);
+        world.step(DT);
+        assert_eq!(world.projectiles.len(), 1, "full cast fires");
+    }
+
+    #[test]
+    fn stun_interrupts_a_cast() {
+        let (mut world, o) = arena(Class::Mage);
+        world.queue_action(1, Action::BeginCast { spell_id: FIREBALL });
+        world.step(DT);
+        let daze = StatusEffect { kind: StatusKind::Dazed, duration: 1.0, params: vec![StatusParam::Stun] };
+        let now = world.time;
+        world.players.get_mut(&1).unwrap().statuses.apply(&daze, None, 0, now);
+        for _ in 0..30 {
+            world.step(DT);
+        }
+        world.queue_action(1, Action::ReleaseCast { spell_id: FIREBALL, aim: Vec3::new(0.0, o.y, 10.0) });
+        world.step(DT);
+        assert!(world.projectiles.is_empty(), "the stun cancelled the cast");
+    }
+
+    #[test]
+    fn actions_wait_for_the_next_tick() {
+        let (mut world, o) = arena(Class::Mage);
+        world.queue_action(1, Action::ReleaseCast { spell_id: FROST_NOVA, aim: Vec3::new(0.0, o.y, 5.0) });
+        let mana = world.player(1).unwrap().resource;
+        assert_eq!(world.player(1).unwrap().resource, mana, "queued, not applied yet");
+        world.step(DT);
+        assert!(world.player(1).unwrap().resource < mana, "applied at the tick");
+    }
+
+    #[test]
+    fn spells_recast_without_cooldown() {
+        let (mut world, _) = arena(Class::Mage);
+        let t = target_at(&mut world, EnemyKind::Dummy, 1.5, 0.0);
+        let hp = world.enemies[t].health.current;
+        cast(&mut world, 1, WHIRLWIND, Vec3::new(0.0, 0.0, 5.0));
+        let after_first = world.enemies[t].health.current;
+        cast(&mut world, 1, WHIRLWIND, Vec3::new(0.0, 0.0, 5.0));
+        assert!(after_first < hp, "first cast lands");
+        assert!(world.enemies[t].health.current < after_first, "immediate recast lands too");
+    }
+
+    #[test]
+    fn slain_enemy_does_not_respawn() {
+        let mut world = world_with_enemies();
+        world.add_player(1, "Slayer".into(), Class::Warrior);
+        let id = world.enemies[0].id;
+        {
+            let e = &mut world.enemies[0];
+            e.health.apply_damage(e.health.max);
+            e.last_attacker = Some(1);
+        }
+        // Well past every kind's old respawn delay (bosses were 90 s).
+        for _ in 0..(120 * SERVER_TICK_HZ) {
             world.step(1.0 / SERVER_TICK_HZ as f32);
         }
-        let lost = start - world.player(2).unwrap().health.current;
         assert!(
-            lost > Ability::FIREBALL.power,
-            "burn DoT should deal damage beyond the direct hit (lost {lost})"
-        );
-        assert!(
-            world.player(2).unwrap().debuffs.is_empty(),
-            "burn should expire after its duration"
-        );
-    }
-
-    #[test]
-    fn fireball_damages_enemy() {
-        let mut world = World::new();
-        world.add_player(1, "Mage".into(), Class::Mage);
-        world.add_player(2, "Target".into(), Class::Warrior);
-
-        // Put the target directly in front of the mage along +Z.
-        let caster = world.players.get_mut(&1).unwrap();
-        caster.position = Vec3::new(0.0, ground_at(0.0, 0.0), 0.0);
-        caster.yaw = 0.0;
-        let target = world.players.get_mut(&2).unwrap();
-        target.position = Vec3::new(0.0, ground_at(0.0, 10.0), 10.0);
-        let start_hp = target.health.current;
-
-        // Fireball.
-        let mut input = InputCommand::default();
-        input.ability_id = Some(Ability::FIREBALL.id);
-        input.aim_point = Some(Vec3::new(0.0, ground_at(0.0, 10.0) + 1.0, 10.0));
-        world.set_input(1, input);
-
-        for _ in 0..40 {
-            world.step(1.0 / SERVER_TICK_HZ as f32);
-        }
-        assert!(
-            world.player(2).unwrap().health.current < start_hp,
-            "fireball should have connected"
-        );
-    }
-
-    #[test]
-    fn cooldown_blocks_recast() {
-        let mut world = World::new();
-        world.add_player(1, "W".into(), Class::Warrior);
-        world.add_player(2, "T".into(), Class::Warrior);
-        // Adjacent so Whirlwind (slot 2) always lands.
-        world.players.get_mut(&2).unwrap().position = world
-            .player(1)
-            .unwrap()
-            .position
-            .add(Vec3::new(1.0, 0.0, 0.0));
-
-        let cast = |world: &mut World| {
-            let mut i = InputCommand::default();
-            i.ability_id = Some(Ability::WHIRLWIND.id);
-            world.set_input(1, i);
-        };
-
-        cast(&mut world);
-        let after_first = world.player(2).unwrap().health.current;
-        cast(&mut world); // immediately again — should be on cooldown
-        let after_second = world.player(2).unwrap().health.current;
-        assert_eq!(
-            after_first, after_second,
-            "second cast must be blocked by CD"
+            world.enemies.iter().all(|e| e.id != id),
+            "a slain enemy must stay gone"
         );
     }
 
@@ -1391,10 +1500,9 @@ mod tests {
         world.players.get_mut(&1).unwrap().position =
             Vec3::new(epos.x + 1.0, epos.y, epos.z);
 
-        // Whirlwind (MeleeAoe) resolves immediately on input.
-        let mut input = InputCommand::default();
-        input.ability_id = Some(Ability::WHIRLWIND.id);
-        world.set_input(1, input);
+        // Whirlwind (Area + Power) resolves when the release is applied.
+        let aim = ahead(&world, 1);
+        cast(&mut world, 1, WHIRLWIND, aim);
 
         assert!(
             world.enemies[0].health.current < start_hp,
@@ -1445,7 +1553,7 @@ mod tests {
     }
 
     #[test]
-    fn melee_button_hits_enemy_in_front() {
+    fn basic_melee_hits_enemy_in_front() {
         let mut world = world_with_enemies();
         world.add_player(1, "Puncher".into(), Class::Warrior);
         let epos = world.enemies[0].position;
@@ -1453,10 +1561,7 @@ mod tests {
         // Stand 2 m in front of the enemy (−Z) and aim at it.
         world.players.get_mut(&1).unwrap().position =
             Vec3::new(epos.x, epos.y, epos.z - 2.0);
-        let mut input = InputCommand::default();
-        input.buttons.set(Buttons::MELEE, true);
-        input.aim_point = Some(epos);
-        world.set_input(1, input);
+        cast(&mut world, 1, MELEE_SPELL_ID, epos);
         assert!(
             world.enemies[0].health.current < before,
             "melee should damage the enemy in the cone"
@@ -1509,7 +1614,7 @@ mod tests {
         place(&mut world, 1, far, 0.0);
         world.step(1.0 / SERVER_TICK_HZ as f32);
         assert!(world.enemies[0].target.is_none(), "too far to notice unprovoked");
-        world.enemies[0].take_hit(5, 1);
+        world.enemies[0].take_hit(PowerType::Power, 5, 1);
         world.step(1.0 / SERVER_TICK_HZ as f32);
         assert_eq!(world.enemies[0].target, Some(1), "getting hit should pull it");
         let start = world.enemies[0].position;
@@ -1601,9 +1706,8 @@ mod tests {
                 ServerMessage::Announcement { text } if text.contains("Gate Warden"))),
             "boss kill should be announced"
         );
-        let snap = world.snapshot();
-        let ServerMessage::Snapshot { players, .. } = snap else { unreachable!() };
-        let q = players.iter().find(|p| p.id == 1).unwrap().quest;
+        let state = world.world_state();
+        let q = state.players.iter().find(|p| p.id == 1).unwrap().quest;
         assert_eq!((q.bosses_slain, q.bosses_total), (1, 3));
     }
 

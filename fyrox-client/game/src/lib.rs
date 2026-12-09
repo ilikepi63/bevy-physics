@@ -38,6 +38,8 @@ mod actors;
 mod driver;
 mod game;
 mod net;
+mod spellcraft_ui;
+mod status_bar;
 mod touch;
 
 pub use fyrox;
@@ -138,6 +140,46 @@ fn spawn_colored_box(
                 .with_local_position(pos)
                 .with_local_rotation(UnitQuaternion::from_axis_angle(&Vector3::y_axis(), yaw))
                 .with_local_scale(size)
+                .build(),
+        ),
+    )
+    .with_surfaces(vec![surface])
+    .build(&mut scene.graph)
+    .transmute()
+}
+
+/// A flat wedge on the ground showing an ability's hit area: `range` metres out
+/// and `half_angle` radians either side of `yaw` (π = full circle). Built in
+/// local space with +Z forward, wound both ways so it's visible from any side.
+fn spawn_reach_wedge(
+    scene: &mut Scene,
+    pos: Vector3<f32>,
+    yaw: f32,
+    range: f32,
+    half_angle: f32,
+) -> Handle<Node> {
+    const SEGMENTS: usize = 24;
+    let up = Vector3::new(0.0, 1.0, 0.0);
+    let v = |x: f32, z: f32| StaticVertex::from_pos_uv_normal(Vector3::new(x, 0.0, z), Vector2::new(0.0, 0.0), up);
+    let mut b = RawMeshBuilder::<StaticVertex>::new(SEGMENTS * 2 + 2, SEGMENTS * 6);
+    for i in 0..SEGMENTS {
+        let a0 = -half_angle + 2.0 * half_angle * i as f32 / SEGMENTS as f32;
+        let a1 = -half_angle + 2.0 * half_angle * (i + 1) as f32 / SEGMENTS as f32;
+        let (p0, p1) = ((a0.sin() * range, a0.cos() * range), (a1.sin() * range, a1.cos() * range));
+        for tri in [[(0.0, 0.0), p0, p1], [(0.0, 0.0), p1, p0]] {
+            for (x, z) in tri {
+                b.insert(v(x, z));
+            }
+        }
+    }
+    let surface = SurfaceBuilder::new(SurfaceResource::new_embedded(SurfaceData::from_raw_mesh(b.build())))
+        .with_material(solid_color_material(255, 90, 60))
+        .build();
+    MeshBuilder::new(
+        BaseBuilder::new().with_local_transform(
+            TransformBuilder::new()
+                .with_local_position(pos)
+                .with_local_rotation(UnitQuaternion::from_axis_angle(&Vector3::y_axis(), yaw))
                 .build(),
         ),
     )

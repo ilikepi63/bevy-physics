@@ -1,103 +1,141 @@
-//! End-to-end networking smoke test: spin up the real UDP server loop, connect
-//! a bare-socket client, stream input, and confirm the authoritative snapshots
-//! reflect the client's movement.
+//! End-to-end networking smoke test: run the real server loop, connect a renet
+//! client, stream movement, cast a spell, and check the replicated world
+//! (full state + versioned diffs applied to a `Replica`) reflects both.
 
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bevy_physics_common::*;
 use bevy_physics_server::run_server;
+use renet::{ConnectionConfig, DefaultChannel, RenetClient};
+use renet_netcode::{ClientAuthentication, NetcodeClientTransport};
 
-fn recv_server_msg(socket: &UdpSocket, deadline: Duration) -> Option<ServerMessage> {
-    socket
-        .set_read_timeout(Some(deadline))
-        .expect("set timeout");
-    let mut buf = [0u8; 2048];
-    match socket.recv_from(&mut buf) {
-        Ok((n, _)) => decode::<ServerMessage>(&buf[..n]),
-        Err(_) => None,
+struct TestClient {
+    client: RenetClient,
+    transport: NetcodeClientTransport,
+    last: Instant,
+    my_id: Option<PlayerId>,
+    replica: Replica,
+    spellbook: Vec<(u8, SpellDesign)>,
+}
+
+impl TestClient {
+    fn connect(server_addr: std::net::SocketAddr) -> Self {
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        let transport = NetcodeClientTransport::new(
+            now,
+            ClientAuthentication::Unsecure {
+                server_addr,
+                client_id: now.as_nanos() as u64,
+                user_data: None,
+                protocol_id: NETCODE_PROTOCOL_ID,
+            },
+            socket,
+        )
+        .unwrap();
+        Self {
+            client: RenetClient::new(ConnectionConfig::default()),
+            transport,
+            last: Instant::now(),
+            my_id: None,
+            replica: Replica::default(),
+            spellbook: Vec::new(),
+        }
+    }
+
+    /// Pump the connection for `dur`, applying everything received.
+    fn pump(&mut self, dur: Duration) {
+        let end = Instant::now() + dur;
+        while Instant::now() < end {
+            let now = Instant::now();
+            let dt = now - self.last;
+            self.last = now;
+            self.client.update(dt);
+            self.transport.update(dt, &mut self.client).unwrap();
+            while let Some(bytes) = self.client.receive_message(DefaultChannel::ReliableOrdered) {
+                match decode::<ServerMessage>(&bytes) {
+                    Some(ServerMessage::Welcome { your_id }) => self.my_id = Some(your_id),
+                    Some(ServerMessage::Spellbook { spells, .. }) => self.spellbook = spells,
+                    Some(ServerMessage::FullState { version, server_time, state }) => {
+                        self.replica.full_state(version, server_time, state);
+                    }
+                    Some(ServerMessage::Diff { version, server_time, diff }) => {
+                        let u = self.replica.diff(version, server_time, diff);
+                        if let Some((from, to)) = u.request {
+                            self.send(ClientMessage::RequestDiffs { from, to }, DefaultChannel::ReliableOrdered);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            self.transport.send_packets(&mut self.client).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn send(&mut self, msg: ClientMessage, channel: DefaultChannel) {
+        self.client.send_message(channel, encode(&msg));
+    }
+
+    fn me(&self) -> &PlayerSnapshot {
+        let id = self.my_id.expect("welcomed");
+        self.replica.state.players.iter().find(|p| p.id == id).expect("we're replicated")
     }
 }
 
 #[test]
-fn client_connects_and_moves() {
-    // Server on an OS-assigned port.
+fn client_connects_moves_and_casts() {
     let server_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let server_addr = server_socket.local_addr().unwrap();
-
     let running = Arc::new(AtomicBool::new(true));
     let handle = {
         let running = running.clone();
         std::thread::spawn(move || run_server(server_socket, running).unwrap())
     };
 
-    // Client.
-    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
-    client.connect(server_addr).unwrap();
-
-    // Handshake.
-    client
-        .send(&encode(&ClientMessage::Hello {
-            name: "Tester".into(),
-            class: Class::Mage,
-        }))
-        .unwrap();
-
-    // Expect a Welcome within a second.
-    let mut my_id = None;
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(2) && my_id.is_none() {
-        if let Some(ServerMessage::Welcome { your_id, .. }) =
-            recv_server_msg(&client, Duration::from_millis(500))
-        {
-            my_id = Some(your_id);
-        }
-    }
-    let my_id = my_id.expect("server should have welcomed us");
-
-    // Grab an initial position from a snapshot.
-    let mut start_pos = None;
+    let mut c = TestClient::connect(server_addr);
     let t = Instant::now();
-    while t.elapsed() < Duration::from_secs(2) && start_pos.is_none() {
-        if let Some(ServerMessage::Snapshot { players, .. }) =
-            recv_server_msg(&client, Duration::from_millis(500))
-        {
-            start_pos = players.iter().find(|p| p.id == my_id).map(|p| p.position);
-        }
+    while !c.client.is_connected() && t.elapsed() < Duration::from_secs(3) {
+        c.pump(Duration::from_millis(20));
     }
-    let start_pos = start_pos.expect("we should appear in a snapshot");
+    assert!(c.client.is_connected(), "should connect over netcode");
 
-    // Stream "full forward" input for ~1 second.
+    c.send(ClientMessage::Hello { name: "Tester".into(), class: Class::Mage }, DefaultChannel::ReliableOrdered);
+    c.pump(Duration::from_millis(400));
+    assert!(c.my_id.is_some(), "server should have welcomed us");
+    assert!(c.replica.version >= 1, "full state received");
+    let start_pos = c.me().position;
+    let start_mana = c.me().resource;
+
+    // Stream "full forward" movement for ~1 s (unreliable channel).
     for seq in 0..30 {
-        let mut input = InputCommand::default();
-        input.seq = seq;
-        input.move_dir = Vec2::new(0.0, 1.0);
-        input.yaw = 0.0;
-        client.send(&encode(&ClientMessage::Input(input))).unwrap();
-        std::thread::sleep(Duration::from_millis(33));
+        c.send(
+            ClientMessage::Input(InputCommand { seq, move_dir: Vec2::new(0.0, 1.0) }),
+            DefaultChannel::Unreliable,
+        );
+        c.pump(Duration::from_millis(33));
     }
+    c.send(ClientMessage::Input(InputCommand { seq: 31, move_dir: Vec2::ZERO }), DefaultChannel::Unreliable);
+    c.pump(Duration::from_millis(300));
+    let moved = c.me().position.distance(start_pos);
+    assert!(moved > 3.0, "player should have moved (moved {moved:.2} m)");
 
-    // Confirm the authoritative position advanced.
-    let mut end_pos = start_pos;
-    let mut last_seq_ack = 0;
-    let t = Instant::now();
-    while t.elapsed() < Duration::from_secs(2) {
-        if let Some(ServerMessage::Snapshot { players, .. }) =
-            recv_server_msg(&client, Duration::from_millis(500))
-        {
-            if let Some(p) = players.iter().find(|p| p.id == my_id) {
-                end_pos = p.position;
-                last_seq_ack = p.last_processed_input;
-            }
-        }
-    }
+    // We got a starter spellbook; an instant spell from it (Frost Nova costs
+    // mana) shows up in the replicated state.
+    let (nova, _) = c
+        .spellbook
+        .iter()
+        .find(|(_, d)| d.kind == SpellKind::Area && d.types == [PowerType::Frost])
+        .expect("starter spellbook has Frost Nova")
+        .clone();
+    let aim = c.me().position.add(Vec3::new(0.0, 0.0, 5.0));
+    c.send(ClientMessage::ReleaseCast { spell_id: nova, aim }, DefaultChannel::ReliableOrdered);
+    c.pump(Duration::from_millis(300));
+    assert!(c.me().resource < start_mana, "the cast should have spent mana");
 
     running.store(false, Ordering::Relaxed);
     let _ = handle.join();
-
-    let moved = end_pos.distance(start_pos);
-    assert!(moved > 3.0, "player should have moved (moved {moved:.2} m)");
-    assert!(last_seq_ack > 0, "server should have acked our inputs");
 }

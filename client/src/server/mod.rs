@@ -1,18 +1,15 @@
-//! Client-side networking (Phase 3).
+//! Client-side networking (Phase 3, legacy Bevy client).
 //!
-//! A background thread owns the UDP socket and shuttles messages to/from the
-//! Bevy world over channels. On the main thread we stream the local player's
-//! input up at `CLIENT_INPUT_HZ` and apply authoritative snapshots down,
-//! spawning a low-poly avatar for every *other* connected player.
+//! `transport` runs renet on a background thread and keeps the replicated
+//! world in step with the server's versioned diffs. On the main thread we
+//! stream movement at `CLIENT_INPUT_HZ`, send casts as `BeginCast` /
+//! `ReleaseCast`, and spawn a low-poly avatar for every *other* player.
 //!
 //! This plugin is opt-in: it only activates when the `BEVYMMO_SERVER`
 //! environment variable is set (e.g. `BEVYMMO_SERVER=127.0.0.1:5555`), so the
 //! single-player Elwynn Forest demo keeps running with no server attached.
 
 use std::collections::HashMap;
-use std::net::UdpSocket;
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bevy::prelude::*;
@@ -21,21 +18,23 @@ use bevy_physics_common as proto;
 use crate::character_controller::{CharacterDirection, Player};
 use crate::character_model::{spawn_humanoid, HumanStyle};
 
+mod transport;
+use transport::{connect, Incoming, NetLink};
+
 // ---------------------------------------------------------------------------
 // Resources
 // ---------------------------------------------------------------------------
 
 #[derive(Resource)]
-struct NetLink {
-    to_net: Sender<proto::ClientMessage>,
-    from_net: Arc<Mutex<Receiver<proto::ServerMessage>>>,
-}
+struct Net(NetLink);
 
 #[derive(Resource, Default)]
 struct NetState {
     local_id: Option<proto::PlayerId>,
     remotes: HashMap<proto::PlayerId, Entity>,
     input_seq: u32,
+    /// Cast-time spell in progress: id + seconds until its `ReleaseCast`.
+    casting: Option<(u8, f32)>,
 }
 
 #[derive(Resource)]
@@ -61,7 +60,7 @@ impl Plugin for NetworkClientPlugin {
         match connect(&addr) {
             Ok(link) => {
                 info!("[net] connecting to {addr}");
-                app.insert_resource(link)
+                app.insert_resource(Net(link))
                     .init_resource::<NetState>()
                     .insert_resource(InputThrottle(Timer::new(
                         Duration::from_secs_f32(1.0 / proto::CLIENT_INPUT_HZ as f32),
@@ -74,61 +73,6 @@ impl Plugin for NetworkClientPlugin {
     }
 }
 
-/// Spin up the socket thread and return the channel link. The client's chosen
-/// class defaults to Mage but can be overridden with `BEVYMMO_CLASS`.
-fn connect(addr: &str) -> std::io::Result<NetLink> {
-    let socket = UdpSocket::bind("0.0.0.0:0")?;
-    socket.connect(addr)?;
-    socket.set_nonblocking(true)?;
-
-    let (to_net_tx, to_net_rx) = channel::<proto::ClientMessage>();
-    let (from_net_tx, from_net_rx) = channel::<proto::ServerMessage>();
-
-    // Say hello immediately.
-    let class = match std::env::var("BEVYMMO_CLASS").as_deref() {
-        Ok("warrior") => proto::Class::Warrior,
-        Ok("priest") => proto::Class::Priest,
-        _ => proto::Class::Mage,
-    };
-    let name = std::env::var("BEVYMMO_NAME").unwrap_or_else(|_| "Adventurer".into());
-    socket
-        .send(&proto::encode(&proto::ClientMessage::Hello {
-            name,
-            class,
-        }))
-        .ok();
-
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 2048];
-        loop {
-            // Inbound: socket -> world.
-            loop {
-                match socket.recv(&mut buf) {
-                    Ok(n) => {
-                        if let Some(msg) = proto::decode::<proto::ServerMessage>(&buf[..n]) {
-                            if from_net_tx.send(msg).is_err() {
-                                return; // world dropped the receiver — shut down
-                            }
-                        }
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                    Err(_) => break,
-                }
-            }
-            // Outbound: world -> socket.
-            while let Ok(msg) = to_net_rx.try_recv() {
-                let _ = socket.send(&proto::encode(&msg));
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    });
-
-    Ok(NetLink {
-        to_net: to_net_tx,
-        from_net: Arc::new(Mutex::new(from_net_rx)),
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Systems
 // ---------------------------------------------------------------------------
@@ -137,17 +81,61 @@ fn connect(addr: &str) -> std::io::Result<NetLink> {
 fn send_input(
     time: Res<Time>,
     mut throttle: ResMut<InputThrottle>,
-    link: Res<NetLink>,
+    link: Res<Net>,
     mut state: ResMut<NetState>,
     keys: Res<ButtonInput<KeyCode>>,
     player: Query<(&Transform, &CharacterDirection), With<Player>>,
 ) {
-    if !throttle.0.tick(time.delta()).just_finished() {
-        return;
-    }
     let Ok((transform, dir)) = player.single() else {
         return;
     };
+    let aim = proto::Vec3::new(
+        transform.translation.x + dir.forward.x * 20.0,
+        transform.translation.y,
+        transform.translation.z + dir.forward.z * 20.0,
+    );
+    let send = |msg| {
+        let _ = link.0.to_net.send(msg);
+    };
+
+    // Casts (legacy): keys 1–3 cast the first three spells of the starter
+    // spellbook (ids 1..=3, resolved with the starter specialization). Instants
+    // release now; a cast-time spell sends BeginCast and releases when its
+    // time is up.
+    let slot = if keys.just_pressed(KeyCode::Digit1) {
+        Some(1u8)
+    } else if keys.just_pressed(KeyCode::Digit2) {
+        Some(2)
+    } else if keys.just_pressed(KeyCode::Digit3) {
+        Some(3)
+    } else {
+        None
+    };
+    let spell = slot.and_then(|id| {
+        let design = proto::starter_spells().into_iter().nth(id as usize - 1)?;
+        proto::resolve(&design, &proto::Specialization::starter()).ok().map(|s| (id, s))
+    });
+    if let Some((id, a)) = spell {
+        if a.cast_time > 0.0 {
+            if state.casting.is_none() {
+                send(proto::ClientMessage::BeginCast { spell_id: id });
+                state.casting = Some((id, a.cast_time));
+            }
+        } else {
+            send(proto::ClientMessage::ReleaseCast { spell_id: id, aim });
+        }
+    }
+    if let Some((id, left)) = &mut state.casting {
+        *left -= time.delta_secs();
+        if *left <= 0.0 {
+            send(proto::ClientMessage::ReleaseCast { spell_id: *id, aim });
+            state.casting = None;
+        }
+    }
+
+    if !throttle.0.tick(time.delta()).just_finished() {
+        return;
+    }
 
     // WASD in the camera's local frame: y = forward, x = strafe.
     let mut mv = proto::Vec2::ZERO;
@@ -164,57 +152,43 @@ fn send_input(
         mv.x -= 1.0;
     }
 
-    let yaw = dir.forward.x.atan2(dir.forward.z);
-    // Legacy Bevy client (superseded by fyrox-client): map the number keys to
-    // spell ids directly, since the protocol now casts by spell, not slot.
-    let ability_id = if keys.just_pressed(KeyCode::Digit1) {
-        Some(proto::Ability::FIREBALL.id)
-    } else if keys.just_pressed(KeyCode::Digit2) {
-        Some(proto::Ability::FROST_NOVA.id)
-    } else if keys.just_pressed(KeyCode::Digit3) {
-        Some(proto::Ability::HEAL.id)
-    } else {
-        None
-    };
+    // The protocol takes a world-space direction: rotate the camera-local
+    // stick by the facing yaw.
+    let (sin, cos) = dir.forward.x.atan2(dir.forward.z).sin_cos();
+    let world = proto::Vec2::new(mv.x * cos + mv.y * sin, mv.y * cos - mv.x * sin);
 
     state.input_seq += 1;
-    let cmd = proto::InputCommand {
-        seq: state.input_seq,
-        move_dir: mv,
-        yaw,
-        buttons: proto::Buttons::default(),
-        ability_id,
-        aim_point: Some(proto::Vec3::new(
-            transform.translation.x + dir.forward.x * 20.0,
-            transform.translation.y,
-            transform.translation.z + dir.forward.z * 20.0,
-        )),
-    };
-    let _ = link.to_net.send(proto::ClientMessage::Input(cmd));
+    let cmd = proto::InputCommand { seq: state.input_seq, move_dir: world };
+    send(proto::ClientMessage::Input(cmd));
 }
 
 /// Drain server messages and reconcile remote avatars with the authority.
 fn apply_messages(
     mut commands: Commands,
-    link: Res<NetLink>,
+    link: Res<Net>,
     mut state: ResMut<NetState>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut avatars: Query<(&RemoteAvatar, &mut Transform)>,
 ) {
-    let messages: Vec<proto::ServerMessage> = {
-        let rx = link.from_net.lock().unwrap();
+    let messages: Vec<Incoming> = {
+        let rx = link.0.from_net.lock().unwrap();
         rx.try_iter().collect()
     };
 
     for msg in messages {
         match msg {
-            proto::ServerMessage::Welcome { your_id, .. } => {
+            Incoming::Connected(up) => {
+                if !up {
+                    state.local_id = None; // a reconnect is a fresh join
+                }
+            }
+            Incoming::Msg(proto::ServerMessage::Welcome { your_id }) => {
                 state.local_id = Some(your_id);
                 info!("[net] welcomed as player {your_id}");
             }
-            proto::ServerMessage::Snapshot { players, .. } => {
-                for snap in players {
+            Incoming::State { state: world, .. } => {
+                for snap in world.players {
                     if Some(snap.id) == state.local_id {
                         continue; // don't puppet our own locally-controlled body
                     }
@@ -244,12 +218,12 @@ fn apply_messages(
                     }
                 }
             }
-            proto::ServerMessage::PlayerLeft { id } => {
+            Incoming::Msg(proto::ServerMessage::PlayerLeft { id }) => {
                 if let Some(entity) = state.remotes.remove(&id) {
                     commands.entity(entity).despawn();
                 }
             }
-            proto::ServerMessage::CombatEvent { target, amount, healing, .. } => {
+            Incoming::Msg(proto::ServerMessage::CombatEvent { target, amount, healing, .. }) => {
                 debug!(
                     "[net] combat: {} {} to player {target}",
                     if healing { "heal" } else { "damage" },

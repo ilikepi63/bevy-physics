@@ -19,6 +19,8 @@ path = "src/main.rs"
 bevy.workspace = true
 bevy_rapier3d.workspace = true
 bevy-physics-common = { path = "../common" }
+renet = "2.0.1"
+renet_netcode = "2.0.1"
 
 # On Android, Bevy needs an activity backend. cargo-apk generates a
 # NativeActivity manifest, so we use the matching `android-native-activity`

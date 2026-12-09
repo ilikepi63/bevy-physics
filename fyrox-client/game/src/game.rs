@@ -1,7 +1,7 @@
 use fyrox::graph::SceneGraph;
 use fyrox::{
     core::{
-        algebra::{Point3, UnitQuaternion, Vector2, Vector3},
+        algebra::{Matrix3, Point3, UnitQuaternion, Vector2, Vector3},
         color::Color,
         futures::executor::block_on,
         pool::Handle,
@@ -13,7 +13,7 @@ use fyrox::{
     gui::{
         brush::Brush,
         button::{ButtonBuilder, ButtonMessage},
-        message::UiMessage,
+        message::{MessageDirection, UiMessage},
         stack_panel::StackPanelBuilder,
         text::{TextBuilder, TextMessage},
         widget::{WidgetBuilder, WidgetMessage},
@@ -52,6 +52,8 @@ use crate::net;
 use crate::Input;
 
 use crate::spawn_box;
+use crate::spawn_reach_wedge;
+use crate::status_bar::StatusBar;
 use crate::spawn_colored_box;
 use crate::FloatText;
 
@@ -62,15 +64,20 @@ const JUMP_IMPULSE: f32 = 7.0;
 const GRAVITY: f32 = -19.62;
 /// Camera offset behind + above the character (initial, before mouse-look).
 const CAM_OFFSET: Vector3<f32> = Vector3::new(0.0, 3.0, 6.0);
-/// Orbit camera distance from the character and the height it looks at.
-const CAM_DISTANCE: f32 = 7.0;
-const CAM_HEIGHT: f32 = 2.0;
+/// Orbit camera distance from the character, and the height it orbits/looks
+/// at: ~0.5 m above the head (WoW style), so the character sits low in the frame
+/// and the centre crosshair has a clear line forward. The aim ray starts here.
+const CAM_DISTANCE: f32 = 4.5;
+const CAM_HEIGHT: f32 = 2.3;
 /// Mouse-look sensitivity (radians per pixel).
 const LOOK_SENS: f32 = 0.005;
 /// One-shot attack clip hold (Sword_Attack: 1.5 s raw, played at 1.5×).
 const ATTACK_LEN: f32 = 1.0;
 /// How long the spell-release animation holds after a cast fires.
 const CAST_RELEASE_LEN: f32 = 0.5;
+/// How long a swing's hit-area wedge stays on the ground.
+const REACH_SHOW_SECS: f32 = 0.6;
+
 
 /// Floating-number lifetime (s) and how far it rises over that time (px).
 const FLOAT_LIFETIME: f32 = 1.4;
@@ -106,12 +113,8 @@ fn key_label(key: KeyCode) -> String {
 }
 
 /// Short label shown on an action-bar slot: its keybind + assigned spell name.
-fn slot_label(key: KeyCode, spell: Option<u8>) -> String {
-    let name = spell
-        .and_then(proto::Ability::by_id)
-        .map(|a| a.name)
-        .unwrap_or("—");
-    format!("[{}]\n{}", key_label(key), name)
+fn slot_label(key: KeyCode, spell: Option<&str>) -> String {
+    format!("[{}]\n{}", key_label(key), spell.unwrap_or("—"))
 }
 
 #[derive(Default, Visit, Reflect, Debug)]
@@ -213,15 +216,19 @@ pub struct Game {
     #[visit(skip)]
     #[reflect(hidden)]
     input_seq: u32,
-    /// Spell id to fire on the next input send (resolved from the hotbar slot
-    /// whose keybind was pressed, or emitted at the end of a cast).
+    /// Spell id whose `ReleaseCast` goes out this frame (an instant spell, or a
+    /// cast-time spell whose bar just completed), with the aim at that moment.
     #[visit(skip)]
     #[reflect(hidden)]
     pending_ability: Option<u8>,
+    /// Cast-time spell whose `BeginCast` goes out this frame.
+    #[visit(skip)]
+    #[reflect(hidden)]
+    pending_begin: Option<u8>,
     /// Live projectiles replicated from server snapshots, by id.
     #[visit(skip)]
     #[reflect(hidden)]
-    projectiles: HashMap<u32, Handle<Node>>,
+    projectiles: HashMap<u32, (Handle<Node>, proto::ProjectileSnapshot)>,
     /// One-shot attack (weapon swing) countdown, retriggered on R.
     #[visit(skip)]
     #[reflect(hidden)]
@@ -274,16 +281,21 @@ pub struct Game {
     #[visit(skip)]
     #[reflect(hidden)]
     bar_labels: [Handle<UiNode>; 5],
-    /// Spellbook window (toggled with B) + its per-spell buttons (handle, id).
+    /// Spellbook / builder / specialization window (toggled with B).
     #[visit(skip)]
     #[reflect(hidden)]
-    spellbook_win: Handle<UiNode>,
+    spellcraft: Option<crate::spellcraft_ui::SpellcraftUi>,
     #[visit(skip)]
     #[reflect(hidden)]
     spellbook_open: bool,
+    /// Our spells from the server's `Spellbook`, resolved with our
+    /// specialization (unusable designs are left out), plus their names.
     #[visit(skip)]
     #[reflect(hidden)]
-    spell_buttons: Vec<(Handle<UiNode>, u8)>,
+    spells: HashMap<u8, proto::SpellStats>,
+    #[visit(skip)]
+    #[reflect(hidden)]
+    spell_names: HashMap<u8, String>,
     /// Spell id picked in the spellbook, waiting for the player to click a slot.
     #[visit(skip)]
     #[reflect(hidden)]
@@ -320,14 +332,14 @@ pub struct Game {
     #[visit(skip)]
     #[reflect(hidden)]
     enemy_kind: HashMap<u32, proto::EnemyKind>,
-    /// Active debuffs per enemy id, mirrored from snapshots for status icons.
+    /// Active buffs/debuffs per enemy id, mirrored from snapshots.
     #[visit(skip)]
     #[reflect(hidden)]
-    enemy_debuffs: HashMap<u32, Vec<proto::Debuff>>,
-    /// Debuff status-icon widget per enemy id (a small coloured square).
+    enemy_statuses: HashMap<u32, Vec<proto::StatusSnapshot>>,
+    /// Status bar (buff/debuff chips) per enemy id, above its HP bar.
     #[visit(skip)]
     #[reflect(hidden)]
-    enemy_debuff_icons: HashMap<u32, Handle<UiNode>>,
+    enemy_status_bars: HashMap<u32, StatusBar>,
     /// Loot drops rendered from snapshots (id → world node).
     #[visit(skip)]
     #[reflect(hidden)]
@@ -339,13 +351,21 @@ pub struct Game {
     #[visit(skip)]
     #[reflect(hidden)]
     remote_health: HashMap<proto::PlayerId, (i32, i32)>,
-    /// Active debuffs + status-icon widget per remote player.
+    /// Active buffs/debuffs + status bar per remote player.
     #[visit(skip)]
     #[reflect(hidden)]
-    remote_debuffs: HashMap<proto::PlayerId, Vec<proto::Debuff>>,
+    remote_statuses: HashMap<proto::PlayerId, Vec<proto::StatusSnapshot>>,
     #[visit(skip)]
     #[reflect(hidden)]
-    remote_debuff_icons: HashMap<proto::PlayerId, Handle<UiNode>>,
+    remote_status_bars: HashMap<proto::PlayerId, StatusBar>,
+    /// Our own buffs/debuffs (from our snapshot) + their HUD status bar. Also
+    /// scales predicted movement (slows/stuns) to match the server.
+    #[visit(skip)]
+    #[reflect(hidden)]
+    player_statuses: Vec<proto::StatusSnapshot>,
+    #[visit(skip)]
+    #[reflect(hidden)]
+    player_status_bar: Option<StatusBar>,
     /// Local player health, mirrored from our own authoritative PlayerSnapshot.
     #[visit(skip)]
     #[reflect(hidden)]
@@ -384,10 +404,18 @@ pub struct Game {
     #[visit(skip)]
     #[reflect(hidden)]
     server_addr: Option<String>,
-    /// `driver_time` when the last server packet arrived (connection health).
+    /// The renet connection is up (from the network thread).
     #[visit(skip)]
     #[reflect(hidden)]
-    last_server_msg: f32,
+    net_connected: bool,
+    /// Server clock as of the last replicated version, and our `driver_time`
+    /// when it arrived — to estimate the server clock for projectiles/timers.
+    #[visit(skip)]
+    #[reflect(hidden)]
+    server_time: f64,
+    #[visit(skip)]
+    #[reflect(hidden)]
+    server_time_at: f32,
     /// Full-screen "connecting / can't reach server" blocker + its text.
     #[visit(skip)]
     #[reflect(hidden)]
@@ -451,10 +479,18 @@ pub struct Game {
     #[visit(skip)]
     #[reflect(hidden)]
     quest_bar: Handle<UiNode>,
-    /// A melee swing (R) is queued to send on the next input packet.
+    /// Hit area of the melee/area ability just queued — `(range, half_angle)`,
+    /// drawn as a ground wedge when its packet goes out — plus the live wedge
+    /// node and how long it stays up.
     #[visit(skip)]
     #[reflect(hidden)]
-    melee_pending: bool,
+    pending_reach: Option<(f32, f32)>,
+    #[visit(skip)]
+    #[reflect(hidden)]
+    reach_node: Handle<Node>,
+    #[visit(skip)]
+    #[reflect(hidden)]
+    reach_timer: f32,
 }
 
 /// Floor height beneath `(x, z)`, found by casting a ray *down from `from_y`*
@@ -610,13 +646,13 @@ impl Game {
         self.scene = context.scenes.add(scene);
     }
 
-    /// Request a spell by id. Instant spells fire now; a cast-time spell starts
-    /// a local channel and is only sent to the server when the cast completes
-    /// (so e.g. the fireball leaves at the end of the bar, not the start). The
-    /// server independently validates cooldown/cost, so a rejected cast is a
-    /// no-op there.
+    /// Request a spell by id. Instant spells send a `ReleaseCast` now; a
+    /// cast-time spell sends `BeginCast` and starts the local cast bar, then
+    /// `ReleaseCast` when the bar completes (so e.g. the fireball leaves at the
+    /// end of the bar). Each release carries the crosshair aim at that moment.
+    /// The server validates everything (cast time, cooldown, cost).
     fn request_cast(&mut self, ability_id: u8) {
-        let Some(ability) = proto::Ability::by_id(ability_id) else {
+        let Some(ability) = self.spell(ability_id) else {
             return;
         };
         // Client-side pre-checks mirroring the server's authoritative `try_cast`
@@ -636,20 +672,60 @@ impl Game {
                 self.cast_ability = Some(ability_id);
                 self.cast_elapsed = 0.0;
                 self.cast_total = ability.cast_time;
+                self.pending_begin = Some(ability_id); // tell the server now
             }
         } else {
             self.pending_ability = Some(ability_id);
             self.cooldowns.insert(ability_id, ability.cooldown);
             // Melee-type instants (Strike, Whirlwind, Shield Slam, Frost Nova)
             // play the swing animation for visible feedback.
-            if matches!(
-                ability.kind,
-                proto::AbilityKind::Cone | proto::AbilityKind::MeleeAoe
-            ) {
+            if matches!(ability.kind, proto::SpellKind::Cone | proto::SpellKind::Area) {
                 self.attack_timer = ATTACK_LEN;
                 self.attack_rewind = true;
+                self.pending_reach = Some((ability.range, ability.half_angle));
             }
         }
+    }
+
+    /// Stats of one of our spells (`MELEE_SPELL_ID` = the built-in swing).
+    fn spell(&self, id: u8) -> Option<proto::SpellStats> {
+        if id == proto::MELEE_SPELL_ID {
+            return Some(proto::basic_melee());
+        }
+        self.spells.get(&id).cloned()
+    }
+
+    fn slot_name(&self, i: usize) -> Option<&str> {
+        self.action_bar[i].and_then(|id| self.spell_names.get(&id)).map(String::as_str)
+    }
+
+    /// A new spellbook from the server: resolve our spells, fill an empty
+    /// action bar with the first five, and refresh the spell window.
+    fn apply_spellbook(
+        &mut self,
+        ui: &mut UserInterface,
+        spec: proto::Specialization,
+        book: Vec<(u8, proto::SpellDesign)>,
+    ) {
+        self.spells = book
+            .iter()
+            .filter_map(|(id, d)| proto::resolve(d, &spec).ok().map(|s| (*id, s)))
+            .collect();
+        self.spell_names = book.iter().map(|(id, d)| (*id, d.name.clone())).collect();
+        for slot in self.action_bar.iter_mut() {
+            if slot.is_some_and(|id| !self.spell_names.contains_key(&id)) {
+                *slot = None; // deleted
+            }
+        }
+        if self.action_bar.iter().all(Option::is_none) {
+            for (slot, (id, _)) in self.action_bar.iter_mut().zip(&book) {
+                *slot = Some(*id);
+            }
+        }
+        if let Some(sc) = &mut self.spellcraft {
+            sc.set_spellbook(ui, spec, book);
+        }
+        self.refresh_action_ui(ui);
     }
 
     /// Tick down client-side cooldowns.
@@ -664,8 +740,14 @@ impl Game {
     /// Fire the spell bound to hotbar slot `i`, if any (called from its keybind).
     /// Welcomed by the server and still hearing from it. There is no offline
     /// mode: until this is true the game is blocked behind the connect overlay.
+    /// Estimated server clock: the last replicated version's time plus local
+    /// time since it arrived (diffs only come when something changes).
+    fn server_now(&self) -> f64 {
+        self.server_time + (self.driver_time - self.server_time_at) as f64
+    }
+
     fn is_online(&self) -> bool {
-        self.local_id.is_some() && self.driver_time - self.last_server_msg < 3.0
+        self.local_id.is_some() && self.net_connected
     }
 
     fn cast_slot(&mut self, i: usize) {
@@ -706,27 +788,27 @@ impl Game {
             .with_text("")
             .build(&mut ctx)
             .transmute();
-        // Player HP bar (top-left, under the status line).
+        // Player HP bar (bottom-centre above the action bar; placed each frame).
         self.player_hp_bar =
             TextBuilder::new(WidgetBuilder::new().with_desired_position(Vector2::new(10.0, 54.0)))
                 .with_text("")
                 .build(&mut ctx)
                 .transmute();
-        // Resource (mana/rage/energy) bar, under the HP bar.
+        // Resource (mana/rage/energy) bar, under the HP bar (placed each frame).
         self.resource_bar =
             TextBuilder::new(WidgetBuilder::new().with_desired_position(Vector2::new(10.0, 76.0)))
                 .with_text("")
                 .build(&mut ctx)
                 .transmute();
-        // Progression line (level / XP / gold), under the resource bar.
+        // Progression line (level / XP / gold), under the status line.
         self.prog_bar =
-            TextBuilder::new(WidgetBuilder::new().with_desired_position(Vector2::new(10.0, 98.0)))
+            TextBuilder::new(WidgetBuilder::new().with_desired_position(Vector2::new(10.0, 54.0)))
                 .with_text("")
                 .build(&mut ctx)
                 .transmute();
         // Quest tracker line, under the progression line.
         self.quest_bar =
-            TextBuilder::new(WidgetBuilder::new().with_desired_position(Vector2::new(10.0, 120.0)))
+            TextBuilder::new(WidgetBuilder::new().with_desired_position(Vector2::new(10.0, 76.0)))
                 .with_text("")
                 .build(&mut ctx)
                 .transmute();
@@ -736,14 +818,8 @@ impl Game {
             .build(&mut ctx)
             .transmute();
 
-        // Starter hotbar loadout (any spell can go in any slot via the spellbook).
-        self.action_bar = [
-            Some(proto::Ability::FIREBALL.id),
-            Some(proto::Ability::STRIKE.id),
-            Some(proto::Ability::BLINK.id),
-            Some(proto::Ability::HEAL.id),
-            Some(proto::Ability::SHIELD.id),
-        ];
+        // The action bar fills from our spellbook when the server sends it.
+        self.action_bar = [None; HOTBAR_SLOTS];
 
         // --- Action bar: 5 large buttons near the bottom-centre ---
         // The UI root is a Canvas (positions children by `desired_position`, not
@@ -756,7 +832,7 @@ impl Game {
                     .with_horizontal_alignment(HorizontalAlignment::Center)
                     .with_vertical_alignment(VerticalAlignment::Center),
             )
-            .with_text(&slot_label(self.keybinds.0[i], self.action_bar[i]))
+            .with_text(&slot_label(self.keybinds.0[i], None))
             .build(&mut ctx);
             let btn = ButtonBuilder::new(
                 WidgetBuilder::new()
@@ -774,34 +850,6 @@ impl Game {
             .with_orientation(Orientation::Horizontal)
             .build(&mut ctx)
             .transmute();
-
-        // --- Spellbook window (toggled with B), starts hidden ---
-        let mut book = WidgetBuilder::new();
-        for ability in proto::Ability::ALL {
-            let sbtn = ButtonBuilder::new(
-                WidgetBuilder::new()
-                    .with_height(28.0)
-                    .with_margin(Thickness::uniform(2.0)),
-            )
-            .with_text(ability.name)
-            .build(&mut ctx);
-            self.spell_buttons.push((sbtn.transmute(), ability.id));
-            book = book.with_child(sbtn);
-        }
-        let book_content = StackPanelBuilder::new(book).build(&mut ctx);
-        self.spellbook_win = WindowBuilder::new(
-            WidgetBuilder::new()
-                .with_width(240.0)
-                .with_height(360.0)
-                .with_desired_position(Vector2::new(740.0, 180.0))
-                .with_visibility(false),
-        )
-        .with_title(WindowTitle::text("Spellbook — click a spell, then a slot"))
-        .can_close(true)
-        .open(true)
-        .with_content(book_content)
-        .build(&mut ctx)
-        .transmute();
 
         // --- Keybind window (toggled with Esc), starts hidden ---
         let mut binds = WidgetBuilder::new();
@@ -871,7 +919,9 @@ impl Game {
 
         // `.open(true)` forces the windows visible at build time, so hide them
         // now (the `ctx` borrow of `ui` has ended). They toggle via B / Esc.
-        ui.send(self.spellbook_win, WidgetMessage::Visibility(false));
+        let spellcraft = crate::spellcraft_ui::SpellcraftUi::build(ui);
+        ui.send(spellcraft.window, WidgetMessage::Visibility(false));
+        self.spellcraft = Some(spellcraft);
         ui.send(self.keybind_win, WidgetMessage::Visibility(false));
         // Phones get touch controls from the start; desktop can opt in with
         // BEVYMMO_TOUCH=1 (they also appear on the first touch anywhere).
@@ -919,12 +969,9 @@ impl Game {
             KeyCode::KeyS => self.input.back = pressed,
             KeyCode::KeyA => self.input.left = pressed,
             KeyCode::KeyD => self.input.right = pressed,
-            KeyCode::KeyR if pressed => {
-                // Swing animation + queue a server-authoritative melee.
-                self.attack_timer = ATTACK_LEN;
-                self.attack_rewind = true;
-                self.melee_pending = true;
-            }
+            // Basic melee is a normal (instant, cone) spell: swing animation,
+            // hit-area wedge and a `ReleaseCast`, like any other.
+            KeyCode::KeyR if pressed => self.request_cast(proto::MELEE_SPELL_ID),
             KeyCode::Space if pressed => self.jump_queued = true,
             // B toggles the spellbook; Esc toggles the keybind menu.
             // Opening either frees the mouse cursor.
@@ -935,8 +982,12 @@ impl Game {
                 } else {
                     self.pending_assign = None;
                 }
-                let (win, vis) = (self.spellbook_win, self.spellbook_open);
-                ui.send(win, WidgetMessage::Visibility(vis));
+                if let Some(sc) = &self.spellcraft {
+                    ui.send(sc.window, WidgetMessage::Visibility(self.spellbook_open));
+                    if self.spellbook_open {
+                        sc.bring_to_front(ui);
+                    }
+                }
             }
             KeyCode::Escape if pressed => {
                 self.cursor_locked = false;
@@ -946,6 +997,9 @@ impl Game {
                 }
                 let (win, vis) = (self.keybind_win, self.keybind_open);
                 ui.send(win, WidgetMessage::Visibility(vis));
+                if vis {
+                    ui.send(win, WidgetMessage::Topmost);
+                }
             }
             _ => {}
         }
@@ -965,6 +1019,13 @@ impl Game {
                         "{\"ok\":true}".into()
                     }
                     None => driver::error(&format!("unknown key {name}")),
+                },
+                ["tab", n] => match (n.parse::<usize>(), &mut self.spellcraft) {
+                    (Ok(n), Some(sc)) => {
+                        sc.set_tab(context.user_interfaces.first_mut(), n);
+                        "{\"ok\":true}".into()
+                    }
+                    _ => driver::error("tab expects 0|1|2"),
                 },
                 ["look", yaw, pitch] => match (yaw.parse::<f32>(), pitch.parse::<f32>()) {
                     (Ok(y), Ok(p)) => {
@@ -1031,7 +1092,7 @@ impl Game {
             let key = self.keybinds.0[i];
             ui.send(
                 self.bar_labels[i],
-                TextMessage::Text(slot_label(key, self.action_bar[i])),
+                TextMessage::Text(slot_label(key, self.slot_name(i))),
             );
             ui.send(self.rebind_labels[i], TextMessage::Text(key_label(key)));
         }
@@ -1233,7 +1294,11 @@ impl Plugin for Game {
             Vector3::new(0.0, 0.0, 0.0)
         };
         if moving {
-            let step = move_world * MOVE_SPEED * dt;
+            // Slows/stuns from our own statuses, so prediction matches the
+            // server's movement (same shared multiplier).
+            let speed_mult =
+                proto::snapshot_move_mult(&self.player_statuses);
+            let step = move_world * MOVE_SPEED * speed_mult * dt;
             let step_len = (step.x * step.x + step.z * step.z).sqrt();
             // Wall stop: cast a ray forward at torso height against the map
             // collider and clamp the step so the character halts a radius short
@@ -1301,10 +1366,16 @@ impl Plugin for Game {
         if self.character.is_some() {
             let t = scene.graph[self.character].local_transform_mut();
             t.set_position(Vector3::new(self.char_x, y, self.char_z));
-            // Face the movement direction (model front is +Z).
-            if moving {
-                t.set_rotation(UnitQuaternion::face_towards(&dir, &Vector3::y()));
-            }
+            // Face where the camera looks (model front is +Z), so the body
+            // always points at the crosshair — strafing keeps facing forward.
+            let facing = Vector3::new(-sy, 0.0, -cy);
+            t.set_rotation(UnitQuaternion::face_towards(&facing, &Vector3::y()));
+        }
+        // The hit-area wedge rides along with the character, turning with it.
+        if self.reach_node.is_some() {
+            let t = scene.graph[self.reach_node].local_transform_mut();
+            t.set_position(Vector3::new(self.char_x, y + 0.12, self.char_z));
+            t.set_rotation(UnitQuaternion::from_axis_angle(&Vector3::y_axis(), (-sy).atan2(-cy)));
         }
         // Orbit camera: yaw/pitch (mouse-look) around the character, anchored to
         // ground height so jumps read and the camera doesn't bob.
@@ -1353,9 +1424,7 @@ impl Plugin for Game {
                 self.pending_ability = Some(ability_id); // fire at the end of the cast
                 // Start the cooldown when the cast actually fires (matches the
                 // server, which begins the cooldown on accept).
-                let cd = proto::Ability::by_id(ability_id)
-                    .map(|a| a.cooldown)
-                    .unwrap_or(0.0);
+                let cd = self.spell(ability_id).map_or(0.0, |a| a.cooldown);
                 self.cooldowns.insert(ability_id, cd);
                 self.release_timer = CAST_RELEASE_LEN;
             } else {
@@ -1401,85 +1470,112 @@ impl Plugin for Game {
         if self.damage_flash > 0.0 {
             self.damage_flash = (self.damage_flash - dt * 2.5).max(0.0);
         }
+        // Hit-area wedge: fade out (remove) after its display time.
+        if self.reach_node.is_some() {
+            self.reach_timer -= dt;
+            if self.reach_timer <= 0.0 {
+                scene.graph.remove_node(self.reach_node);
+                self.reach_node = Handle::NONE;
+            }
+        }
 
         // --- Networking (opt-in): stream input up, apply snapshots down ---
         if self.net.is_some() {
+            // Actions go out the frame they happen: BeginCast, then ReleaseCast
+            // with the world point under the crosshair at release — cast the eye
+            // ray along the camera's forward against the real map collider (a
+            // far point straight ahead if it hits nothing).
+            if let Some(spell_id) = self.pending_begin.take() {
+                if let Some(link) = &self.net {
+                    let _ = link.to_net.send(proto::ClientMessage::BeginCast { spell_id });
+                }
+            }
+            if let Some(spell_id) = self.pending_ability.take() {
+                let aim = {
+                    let (sp, cp) = self.cam_pitch.sin_cos();
+                    let fwd = Vector3::new(-sy * cp, -sp, -cy * cp);
+                    let eye = Point3::new(self.char_x, ground + CAM_HEIGHT, self.char_z);
+                    let mut hits = Vec::new();
+                    scene.graph.physics.cast_ray(
+                        RayCastOptions {
+                            ray_origin: eye,
+                            ray_direction: fwd,
+                            max_len: 100.0,
+                            groups: Default::default(),
+                            sort_results: true,
+                        },
+                        &mut hits,
+                    );
+                    let tgt = hits
+                        .first()
+                        .map(|h| h.position.coords)
+                        .unwrap_or_else(|| eye.coords + fwd * 100.0);
+                    proto::Vec3::new(tgt.x, tgt.y, tgt.z)
+                };
+                if let Some(link) = &self.net {
+                    let _ = link.to_net.send(proto::ClientMessage::ReleaseCast { spell_id, aim });
+                }
+                // Show the hit area of a melee/area release, aimed exactly as
+                // the server resolves it (toward the aim point).
+                if let Some((range, half)) = self.pending_reach.take() {
+                    if self.reach_node.is_some() {
+                        scene.graph.remove_node(self.reach_node);
+                    }
+                    let yaw = (aim.x - self.char_x).atan2(aim.z - self.char_z);
+                    let at = Vector3::new(self.char_x, self.char_y + 0.12, self.char_z);
+                    self.reach_node = spawn_reach_wedge(scene, at, yaw, range, half);
+                    self.reach_timer = REACH_SHOW_SECS;
+                }
+            }
+
+            // Movement streams at CLIENT_INPUT_HZ (unreliable, latest wins):
+            // our world-space direction, so the server reproduces exactly the
+            // movement we predicted. Frozen while dead.
             self.input_accum += dt;
             let interval = 1.0 / proto::CLIENT_INPUT_HZ as f32;
             if self.input_accum >= interval {
                 self.input_accum = 0.0;
-                // Send our world-space move direction with yaw 0, so the server
-                // reproduces exactly the movement we predicted. Frozen while dead.
                 let mv = if self.dead {
                     proto::Vec2::ZERO
                 } else {
                     proto::Vec2::new(move_world.x, move_world.z)
                 };
                 self.input_seq += 1;
-                // Send the queued melee as one MELEE-button packet (the server
-                // edge-triggers a swing on the rising edge).
-                let mut buttons = proto::Buttons::default();
-                buttons.set(proto::Buttons::MELEE, self.melee_pending);
-                self.melee_pending = false;
-                let cmd = proto::InputCommand {
-                    seq: self.input_seq,
-                    move_dir: mv,
-                    yaw: 0.0,
-                    buttons,
-                    ability_id: self.pending_ability.take(),
-                    // Fire at the world point under the crosshair: cast the eye
-                    // ray along the camera's forward direction against the REAL
-                    // map collider (not the old flat terrain), so the shot travels
-                    // where the player is actually looking. Falls back to a far
-                    // point straight ahead if the ray hits nothing.
-                    aim_point: {
-                        let (sp, cp) = self.cam_pitch.sin_cos();
-                        let fwd = Vector3::new(-sy * cp, -sp, -cy * cp);
-                        let eye = Point3::new(self.char_x, ground + CAM_HEIGHT, self.char_z);
-                        let mut hits = Vec::new();
-                        scene.graph.physics.cast_ray(
-                            RayCastOptions {
-                                ray_origin: eye,
-                                ray_direction: fwd,
-                                max_len: 100.0,
-                                groups: Default::default(),
-                                sort_results: true,
-                            },
-                            &mut hits,
-                        );
-                        let tgt = hits
-                            .first()
-                            .map(|h| h.position.coords)
-                            .unwrap_or_else(|| eye.coords + fwd * 100.0);
-                        Some(proto::Vec3::new(tgt.x, tgt.y, tgt.z))
-                    },
-                };
+                let cmd = proto::InputCommand { seq: self.input_seq, move_dir: mv };
                 if let Some(link) = &self.net {
                     let _ = link.to_net.send(proto::ClientMessage::Input(cmd));
                 }
             }
 
-            let messages: Vec<proto::ServerMessage> = self
+            let messages: Vec<net::Incoming> = self
                 .net
                 .as_ref()
                 .map(|link| link.from_net.lock().unwrap().try_iter().collect())
                 .unwrap_or_default();
-            if !messages.is_empty() {
-                self.last_server_msg = self.driver_time;
-            }
             for msg in messages {
                 match msg {
-                    proto::ServerMessage::Welcome { your_id, .. } => {
+                    net::Incoming::Connected(up) => {
+                        self.net_connected = up;
+                        if !up {
+                            // A reconnect is a fresh join (new player id); the
+                            // first replicated state snaps our position again.
+                            self.local_id = None;
+                            self.local_snap_pos = None;
+                        }
+                    }
+                    net::Incoming::Msg(proto::ServerMessage::Welcome { your_id }) => {
                         self.local_id = Some(your_id);
                         fyrox::core::log::Log::info(format!("[net] welcomed as player {your_id}"));
                     }
-                    proto::ServerMessage::Snapshot {
-                        players,
-                        enemies,
-                        projectiles,
-                        loot,
-                        ..
-                    } => {
+                    net::Incoming::State { state, server_time } => {
+                        self.server_time = server_time;
+                        self.server_time_at = self.driver_time;
+                        let proto::WorldState {
+                            players,
+                            enemies,
+                            projectiles,
+                            loot,
+                        } = state;
                         for snap in players {
                             let pos =
                                 Vector3::new(snap.position.x, snap.position.y, snap.position.z);
@@ -1543,13 +1639,14 @@ impl Plugin for Game {
                                 self.player_level = snap.level;
                                 self.player_gold = snap.gold;
                                 self.player_quest = Some(snap.quest);
+                                self.player_statuses = snap.statuses.clone();
                                 self.dead = now_dead;
                                 self.local_snap_pos = Some(pos);
                                 continue; // never puppet our own body's position
                             }
                             self.remote_health
                                 .insert(snap.id, (snap.health.current, snap.health.max));
-                            self.remote_debuffs.insert(snap.id, snap.debuffs.clone());
+                            self.remote_statuses.insert(snap.id, snap.statuses.clone());
                             // Models are rooted at the feet; snapshots carry the
                             // body centre (floor + PLAYER_FEET_OFFSET).
                             let feet = pos - Vector3::new(0.0, terrain::PLAYER_FEET_OFFSET, 0.0);
@@ -1600,7 +1697,7 @@ impl Plugin for Game {
                             }
                             self.enemy_health
                                 .insert(en.id, (en.health.current, en.health.max));
-                            self.enemy_debuffs.insert(en.id, en.debuffs.clone());
+                            self.enemy_statuses.insert(en.id, en.statuses.clone());
                             let pos = Vector3::new(en.position.x, en.position.y, en.position.z);
                             let ks = en.kind.scale();
                             // Models are rooted at the feet; the server seats
@@ -1639,7 +1736,7 @@ impl Plugin for Game {
                         });
                         self.enemy_health.retain(|id, _| live_enemies.contains(id));
                         self.enemy_kind.retain(|id, _| live_enemies.contains(id));
-                        self.enemy_debuffs.retain(|id, _| live_enemies.contains(id));
+                        self.enemy_statuses.retain(|id, _| live_enemies.contains(id));
 
                         // Loot drops: spawn/update/remove, coloured by kind.
                         let mut live_loot = std::collections::HashSet::new();
@@ -1685,18 +1782,12 @@ impl Plugin for Game {
                         let mut live = std::collections::HashSet::new();
                         for proj in &projectiles {
                             live.insert(proj.id);
-                            let pos =
-                                Vector3::new(proj.position.x, proj.position.y, proj.position.z);
-                            if let Some(&h) = self.projectiles.get(&proj.id) {
-                                scene.graph[h].local_transform_mut().set_position(pos);
-                            } else {
-                                // Colour the projectile by its spell so it reads
-                                // as a fireball / bolt rather than a plain box.
-                                let color = match proj.ability_id {
-                                    id if id == proto::Ability::FIREBALL.id => (255, 140, 30),
-                                    id if id == proto::Ability::SMITE.id => (255, 240, 150),
-                                    _ => (230, 230, 255),
-                                };
+                            let p = proj.position_at(server_time);
+                            let pos = Vector3::new(p.x, p.y, p.z);
+                            if !self.projectiles.contains_key(&proj.id) {
+                                // Colour the projectile by its power type so a
+                                // fireball / frostbolt / bleeding arrow read apart.
+                                let color = proj.power.color();
                                 let h = spawn_colored_box(
                                     scene,
                                     pos,
@@ -1704,10 +1795,10 @@ impl Plugin for Game {
                                     0.0,
                                     color,
                                 );
-                                self.projectiles.insert(proj.id, h);
+                                self.projectiles.insert(proj.id, (h, *proj));
                             }
                         }
-                        self.projectiles.retain(|id, h| {
+                        self.projectiles.retain(|id, (h, _)| {
                             if live.contains(id) {
                                 true
                             } else {
@@ -1716,35 +1807,48 @@ impl Plugin for Game {
                             }
                         });
                     }
-                    proto::ServerMessage::PlayerLeft { id } => {
+                    net::Incoming::Msg(proto::ServerMessage::PlayerLeft { id }) => {
                         if let Some(actor) = self.remotes.remove(&id) {
                             scene.graph.remove_node(actor.root);
                         }
                         self.remote_health.remove(&id);
-                        self.remote_debuffs.remove(&id);
-                        if let Some(h) = self.remote_debuff_icons.remove(&id) {
-                            context
-                                .user_interfaces
-                                .first_mut()
-                                .send(h, WidgetMessage::Remove);
+                        self.remote_statuses.remove(&id);
+                        if let Some(bar) = self.remote_status_bars.remove(&id) {
+                            bar.remove(context.user_interfaces.first_mut());
                         }
                     }
-                    proto::ServerMessage::CombatEvent {
+                    net::Incoming::Msg(proto::ServerMessage::CombatEvent {
                         target,
                         amount,
                         healing,
                         ..
-                    } => {
+                    }) => {
                         if amount > 0 {
                             combat_events.push((target, amount, healing));
                         }
                     }
-                    proto::ServerMessage::Announcement { text } => {
+                    net::Incoming::Msg(proto::ServerMessage::Spellbook { specialization, spells }) => {
+                        self.apply_spellbook(context.user_interfaces.first_mut(), specialization, spells);
+                    }
+                    net::Incoming::Msg(proto::ServerMessage::SpellRejected { reason }) => {
+                        if let Some(sc) = &self.spellcraft {
+                            sc.show_error(context.user_interfaces.first_mut(), &reason);
+                        }
+                    }
+                    net::Incoming::Msg(proto::ServerMessage::Announcement { text }) => {
                         fyrox::core::log::Log::info(format!("[server] {text}"));
                         self.announcement = Some((text, 6.0));
                     }
                     _ => {}
                 }
+            }
+
+            // Projectiles fly in straight lines and are replicated once (origin,
+            // velocity, spawn time): place them from the estimated server clock.
+            let now = self.server_now();
+            for (h, proj) in self.projectiles.values() {
+                let p = proj.position_at(now);
+                scene.graph[*h].local_transform_mut().set_position(Vector3::new(p.x, p.y, p.z));
             }
 
             // Smoothly follow each avatar's latest snapshot (server ticks at
@@ -1838,6 +1942,7 @@ impl Plugin for Game {
             }
         }
 
+        let server_now = self.server_now();
         // World-anchored HP bars: create/update a text widget per remote player,
         // positioned at its projected screen location (off-screen if behind us).
         if self.net.is_some() {
@@ -1852,6 +1957,14 @@ impl Plugin for Game {
                     false
                 }
             });
+            self.remote_status_bars.retain(|pid, bar| {
+                if remotes.contains_key(pid) {
+                    true
+                } else {
+                    bar.remove(ui);
+                    false
+                }
+            });
             for (pid, sp, (cur, max)) in bar_updates {
                 let handle = *self.health_bars.entry(pid).or_insert_with(|| {
                     let mut ctx = ui.build_ctx();
@@ -1863,31 +1976,13 @@ impl Plugin for Game {
                 let pos = sp.unwrap_or(Vector2::new(-1000.0, -1000.0));
                 ui.send(handle, WidgetMessage::DesiredPosition(pos));
                 ui.send(handle, TextMessage::Text(format!("HP {cur}/{max}")));
-                // Debuff status square above the remote player's HP bar.
-                let color = self
-                    .remote_debuffs
-                    .get(&pid)
-                    .and_then(|v| v.first())
-                    .map(|d| d.kind.color());
-                let icon = *self.remote_debuff_icons.entry(pid).or_insert_with(|| {
-                    let mut ctx = ui.build_ctx();
-                    TextBuilder::new(WidgetBuilder::new())
-                        .with_font_size(22.0f32.into())
-                        .with_text("")
-                        .build(&mut ctx)
-                        .transmute()
-                });
-                match (sp, color) {
-                    (Some(p), Some((r, g, b))) => {
-                        ui.send(icon, WidgetMessage::DesiredPosition(p + Vector2::new(0.0, -20.0)));
-                        ui.send(
-                            icon,
-                            WidgetMessage::Foreground(Brush::Solid(Color::opaque(r, g, b)).into()),
-                        );
-                        ui.send(icon, TextMessage::Text("■".to_owned()));
-                    }
-                    _ => ui.send(icon, TextMessage::Text(String::new())),
-                }
+                // Buff/debuff chips just above the remote player's HP bar.
+                let bar = self
+                    .remote_status_bars
+                    .entry(pid)
+                    .or_insert_with(|| StatusBar::new(ui, 14.0));
+                let statuses = self.remote_statuses.get(&pid).map_or(&[][..], |v| v);
+                bar.update(ui, sp.map(|p| p + Vector2::new(0.0, -18.0)), statuses, server_now);
             }
 
             // Enemy HP bars — same lazy create / retain pattern as players.
@@ -1900,11 +1995,11 @@ impl Plugin for Game {
                     false
                 }
             });
-            self.enemy_debuff_icons.retain(|id, h| {
+            self.enemy_status_bars.retain(|id, bar| {
                 if enemies_alive.contains_key(id) {
                     true
                 } else {
-                    ui.send(*h, WidgetMessage::Remove);
+                    bar.remove(ui);
                     false
                 }
             });
@@ -1931,31 +2026,13 @@ impl Plugin for Game {
                     format!("{name} {cur}/{max}")
                 };
                 ui.send(handle, TextMessage::Text(label));
-                // Debuff status square, sitting just above the HP bar.
-                let color = self
-                    .enemy_debuffs
-                    .get(&eid)
-                    .and_then(|v| v.first())
-                    .map(|d| d.kind.color());
-                let icon = *self.enemy_debuff_icons.entry(eid).or_insert_with(|| {
-                    let mut ctx = ui.build_ctx();
-                    TextBuilder::new(WidgetBuilder::new())
-                        .with_font_size(22.0f32.into())
-                        .with_text("")
-                        .build(&mut ctx)
-                        .transmute()
-                });
-                match (sp, color) {
-                    (Some(p), Some((r, g, b))) => {
-                        ui.send(icon, WidgetMessage::DesiredPosition(p + Vector2::new(0.0, -20.0)));
-                        ui.send(
-                            icon,
-                            WidgetMessage::Foreground(Brush::Solid(Color::opaque(r, g, b)).into()),
-                        );
-                        ui.send(icon, TextMessage::Text("■".to_owned()));
-                    }
-                    _ => ui.send(icon, TextMessage::Text(String::new())),
-                }
+                // Buff/debuff chips, sitting just above the HP bar.
+                let bar = self
+                    .enemy_status_bars
+                    .entry(eid)
+                    .or_insert_with(|| StatusBar::new(ui, 14.0));
+                let statuses = self.enemy_statuses.get(&eid).map_or(&[][..], |v| v);
+                bar.update(ui, sp.map(|p| p + Vector2::new(0.0, -18.0)), statuses, server_now);
             }
         }
 
@@ -2006,6 +2083,24 @@ impl Plugin for Game {
                 )),
             );
             self.touch.layout(ui);
+            // Menus scale with the screen: big enough to tap on phones (touch),
+            // a little larger on big desktop windows.
+            let ui_scale = if self.touch.enabled {
+                (screen_size.y / 450.0).clamp(1.0, 3.0)
+            } else {
+                (screen_size.y / 800.0).clamp(1.0, 1.6)
+            };
+            if let (Some(sc), true) = (&self.spellcraft, self.spellbook_open) {
+                sc.layout(ui, screen_size, ui_scale);
+            }
+            if self.keybind_open {
+                let scale = Matrix3::new_nonuniform_scaling(&Vector2::new(ui_scale, ui_scale));
+                ui.send(self.keybind_win, WidgetMessage::LayoutTransform(scale));
+                // Full screen, like the spell window.
+                ui.send(self.keybind_win, WidgetMessage::Width(screen_size.x));
+                ui.send(self.keybind_win, WidgetMessage::Height(screen_size.y));
+                ui.send(self.keybind_win, WidgetMessage::DesiredPosition(Vector2::zeros()));
+            }
             // The touch grid replaces the bottom-centre hotbar.
             ui.send(self.bar_panel, WidgetMessage::Visibility(!self.touch.enabled));
             // Anchor the action bar to the bottom-centre (5 buttons ~ 390px wide).
@@ -2025,11 +2120,11 @@ impl Plugin for Game {
                     .unwrap_or(0.0);
                 let (text, col) = if cd > 0.0 {
                     (
-                        format!("{}\n{:.1}s", slot_label(key, self.action_bar[i]), cd),
+                        format!("{}\n{:.1}s", slot_label(key, self.slot_name(i)), cd),
                         Color::opaque(130, 130, 140),
                     )
                 } else {
-                    (slot_label(key, self.action_bar[i]), Color::WHITE)
+                    (slot_label(key, self.slot_name(i)), Color::WHITE)
                 };
                 // Touch mode mirrors the hotbar into the right-hand grid.
                 for label in [self.bar_labels[i], self.touch.slot_labels[i]] {
@@ -2103,6 +2198,28 @@ impl Plugin for Game {
                     self.player_hp_bar,
                     WidgetMessage::Foreground(Brush::Solid(hp_col).into()),
                 );
+                let server_now = self.server_now();
+                // Bottom-centre unit frame: buff/debuff chips over the HP bar
+                // over the resource bar, sitting just above the action bar
+                // (or the screen edge on touch, where the hotbar is hidden).
+                let bottom = if self.touch.enabled {
+                    screen_size.y - 12.0
+                } else {
+                    screen_size.y - 92.0
+                };
+                let left = (screen_size.x - 280.0) * 0.5;
+                ui.send(
+                    self.player_hp_bar,
+                    WidgetMessage::DesiredPosition(Vector2::new(left, bottom - 44.0)),
+                );
+                ui.send(
+                    self.resource_bar,
+                    WidgetMessage::DesiredPosition(Vector2::new(left, bottom - 22.0)),
+                );
+                let bar = self
+                    .player_status_bar
+                    .get_or_insert_with(|| StatusBar::new(ui, 16.0));
+                bar.update(ui, Some(Vector2::new(left, bottom - 70.0)), &self.player_statuses, server_now);
 
                 // Resource (mana/rage/energy) bar.
                 let res_max = self.player_resource_max.max(1);
@@ -2273,7 +2390,11 @@ impl Plugin for Game {
         {
             if let PhysicalKey::Code(code) = ke.physical_key {
                 let pressed = ke.state == ElementState::Pressed;
-                self.handle_key(code, pressed, context.user_interfaces.first_mut());
+                // Typing a spell name: keys go to the text box, not the game.
+                let typing = self.spellcraft.as_ref().is_some_and(|sc| sc.name_focused);
+                if !typing || !pressed {
+                    self.handle_key(code, pressed, context.user_interfaces.first_mut());
+                }
             }
         }
         Ok(())
@@ -2288,7 +2409,7 @@ impl Plugin for Game {
         // A window's own X button closes it — keep our open-state flags in sync
         // (the toggle keys read them). The window handles the actual hide itself.
         if message.data::<WindowMessage>() == Some(&WindowMessage::Close) {
-            if message.destination() == self.spellbook_win {
+            if self.spellcraft.as_ref().is_some_and(|sc| message.destination() == sc.window) {
                 self.spellbook_open = false;
                 self.pending_assign = None;
             } else if message.destination() == self.keybind_win {
@@ -2296,6 +2417,22 @@ impl Plugin for Game {
                 self.rebinding = None;
             }
             return Ok(());
+        }
+
+        // The spell-name box: track focus (hotkeys are ignored while typing)
+        // and take its text.
+        if let Some(sc) = &mut self.spellcraft {
+            if message.destination() == sc.name_box && message.direction() == MessageDirection::FromWidget {
+                if let Some(TextMessage::Text(name)) = message.data::<TextMessage>() {
+                    sc.set_name(context.user_interfaces.first_mut(), name.clone());
+                    return Ok(());
+                }
+                match message.data::<WidgetMessage>() {
+                    Some(WidgetMessage::Focus) => sc.name_focused = true,
+                    Some(WidgetMessage::Unfocus) => sc.name_focused = false,
+                    _ => {}
+                }
+            }
         }
 
         // Only button clicks matter beyond this point.
@@ -2321,10 +2458,21 @@ impl Plugin for Game {
             return Ok(());
         }
 
-        // Spellbook: pick a spell, then it waits for a slot click.
-        if let Some(&(_, id)) = self.spell_buttons.iter().find(|(h, _)| *h == src) {
-            self.pending_assign = Some(id);
-            return Ok(());
+        // Spell window: pick a spell for a slot, or send a spellbook edit.
+        if let Some(sc) = &mut self.spellcraft {
+            match sc.click(context.user_interfaces.first_mut(), src) {
+                Some(crate::spellcraft_ui::UiAction::PickForSlot(id)) => {
+                    self.pending_assign = Some(id);
+                    return Ok(());
+                }
+                Some(crate::spellcraft_ui::UiAction::Send(msg)) => {
+                    if let Some(link) = &self.net {
+                        let _ = link.to_net.send(msg);
+                    }
+                    return Ok(());
+                }
+                None => {}
+            }
         }
 
         // Action-bar slot: assign the picked spell if one is pending, else cast.

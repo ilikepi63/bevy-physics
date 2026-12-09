@@ -7,6 +7,8 @@ edition = "2021"
 [dependencies]
 fyrox = {workspace = true}
 bevy-physics-common = { path = "../../common" }
+renet = "2.0.1"
+renet_netcode = "2.0.1"
 
 [features]
 default = ["fyrox/default"]

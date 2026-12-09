@@ -1,14 +1,7 @@
 use bevy_physics_common::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-/// A live debuff on a player or enemy. `tick_accum` accrues dt and fires one
-/// `kind.dps()` hit each whole second; `source` credits the applier.
-pub struct ActiveDebuff {
-    pub kind: DebuffKind,
-    pub remaining: f32,
-    pub tick_accum: f32,
-    pub source: PlayerId,
-}
+use crate::world::status::Statuses;
 
 pub struct ServerPlayer {
     pub id: PlayerId,
@@ -21,7 +14,6 @@ pub struct ServerPlayer {
     pub yaw: f32,
     pub health: Health,
     pub resource: i32,
-    pub shield: i32,
     /// Progression: XP toward next level, current level (starts 1), looted gold.
     pub xp: u32,
     pub level: u32,
@@ -39,16 +31,18 @@ pub struct ServerPlayer {
     /// Fractional resource regen carried between ticks (per-tick regen is < 1
     /// at 20 Hz, so truncating to i32 each tick would regen nothing).
     pub resource_accum: f32,
-    /// Basic-melee cooldown (seconds).
-    pub melee_cd: f32,
-    /// Was the MELEE button held last input? (edge-detect a fresh swing.)
-    pub melee_held: bool,
+    /// Specialization points per power type.
+    pub specialization: Specialization,
+    /// The spellbook: spell id → design + its resolved stats (re-resolved when
+    /// the specialization changes; `None` = no longer valid, can't be cast).
+    pub spells: BTreeMap<u8, (SpellDesign, Option<SpellStats>)>,
+    /// Active cast: spell id + seconds since its `BeginCast`.
+    pub casting: Option<(u8, f32)>,
     /// Respawn countdown while dead (0 = alive).
     pub respawn: f32,
-    /// Active debuffs (DoTs etc.) currently affecting this player.
-    pub debuffs: Vec<ActiveDebuff>,
+    /// Active buffs/debuffs (DoTs, slows, shields, ...).
+    pub statuses: Statuses,
     pub latest_input: InputCommand,
-    pub last_processed_input: u32,
 }
 
 impl ServerPlayer {
@@ -63,7 +57,6 @@ impl ServerPlayer {
             yaw: 0.0,
             health: Health::new(class.base_health()),
             resource: class.resource_max(),
-            shield: 0,
             xp: 0,
             level: 1,
             gold: 0,
@@ -73,22 +66,75 @@ impl ServerPlayer {
             dungeon_done: false,
             cooldowns: HashMap::new(),
             resource_accum: 0.0,
-            melee_cd: 0.0,
-            melee_held: false,
+            casting: None,
+            specialization: Specialization::starter(),
+            spells: starter_spells()
+                .into_iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    let stats = resolve(&d, &Specialization::starter()).ok();
+                    (i as u8 + 1, (d, stats))
+                })
+                .collect(),
             respawn: 0.0,
-            debuffs: Vec::new(),
+            statuses: Statuses::default(),
             latest_input: InputCommand::default(),
-            last_processed_input: 0,
         }
     }
 
-    pub fn take_damage(&mut self, amount: i32) -> i32 {
-        // Absorb with the shield first.
-        let absorbed = amount.min(self.shield);
-        self.shield -= absorbed;
-        let to_health = amount - absorbed;
+    /// Take a hit: scaled by DamageTaken statuses, soaked by absorbs first.
+    /// Returns the (scaled) damage dealt, including the absorbed part.
+    /// Take `amount` damage of type `ty`: scaled by Defense statuses for that
+    /// type, soaked by absorbs. Returns the (scaled) damage dealt.
+    pub fn take_damage(&mut self, ty: PowerType, amount: i32) -> i32 {
+        let (scaled, to_health) = self.statuses.mitigate(ty, amount);
         self.health.apply_damage(to_health);
-        amount
+        scaled
+    }
+
+    /// Resolved stats of a castable spell (`MELEE_SPELL_ID` = basic melee).
+    pub fn spell(&self, id: u8) -> Option<SpellStats> {
+        if id == MELEE_SPELL_ID {
+            return Some(basic_melee());
+        }
+        self.spells.get(&id).and_then(|(_, stats)| stats.clone())
+    }
+
+    /// Reassign specialization; spells re-resolve (some may become invalid).
+    pub fn set_specialization(&mut self, spec: Specialization) -> Result<(), String> {
+        spec.validate()?;
+        self.specialization = spec;
+        for (design, stats) in self.spells.values_mut() {
+            *stats = resolve(design, &spec).ok();
+        }
+        Ok(())
+    }
+
+    /// Create (`id: None`) or overwrite a spell; returns its id.
+    pub fn save_spell(&mut self, id: Option<u8>, design: SpellDesign) -> Result<u8, String> {
+        let stats = resolve(&design, &self.specialization)?;
+        let id = match id {
+            Some(id) if self.spells.contains_key(&id) => id,
+            Some(_) => return Err("no such spell".into()),
+            None => (1..=u8::MAX)
+                .find(|i| !self.spells.contains_key(i))
+                .ok_or("spellbook is full")?,
+        };
+        self.spells.insert(id, (design, Some(stats)));
+        Ok(id)
+    }
+
+    pub fn delete_spell(&mut self, id: u8) {
+        self.spells.remove(&id);
+        self.cooldowns.remove(&id);
+    }
+
+    /// The spellbook message for this player's client.
+    pub fn spellbook(&self) -> ServerMessage {
+        ServerMessage::Spellbook {
+            specialization: self.specialization,
+            spells: self.spells.iter().map(|(&id, (d, _))| (id, d.clone())).collect(),
+        }
     }
 
     /// Grant XP + gold for a kill and roll over any level-ups. Each level adds

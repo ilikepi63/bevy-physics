@@ -1,77 +1,106 @@
 # Client ↔ Server protocol
 
-Defined in `common/src/lib.rs`; both sides depend on it. Messages are bincode-
-encoded, one per UDP datagram (`encode`/`decode`).
+Defined in `common/src/lib.rs` (messages) and `common/src/replication.rs`
+(world state, diffs, versioning); both sides depend on it. Messages are
+bincode-encoded and carried by **renet** over **netcode.io on UDP**
+(`renet_netcode`, unsecure mode: no connect tokens yet).
 
-**Constants:** `SERVER_TICK_HZ=20`, `CLIENT_INPUT_HZ=30`,
-`DEFAULT_PORT=5555`. `PlayerId=u32`, `Tick=u64`. **Unversioned** while in
-development: client and server must be built from the same tree (a stale build
-fails to decode rather than being rejected).
+**Constants:** `SERVER_TICK_HZ=20`, `CLIENT_INPUT_HZ=30`, `DEFAULT_PORT=5555`,
+`NETCODE_PROTOCOL_ID` (fixed; netcode requires it to match — not a version).
+`PlayerId=u32`. **Unversioned** while in development: client and server must be
+built from the same tree.
 
-## Messages
+## Channels
+| Channel | Carries |
+|---|---|
+| Unreliable | `Input` (movement, latest wins) |
+| Reliable ordered | everything else, both directions |
+
+renet handles acks/resend/de-dup, fragmentation of large messages, and
+connection timeouts (a silent client is disconnected → `PlayerLeft`).
+
+## Client → server
 ```rust
 enum ClientMessage {
-    Hello { protocol: u32, name: String, class: Class },
-    Input(InputCommand),   Ping(u32),   Goodbye,
+    Hello { name: String, class: Class },          // first message after connecting
+    Input(InputCommand),                            // unreliable, 30 Hz
+    BeginCast { spell_id: u8 },                     // cast-time spell starts
+    ReleaseCast { spell_id: u8, aim: Vec3 },        // spell goes off toward aim
+    RequestDiffs { from: u64, to: u64 },            // catch-up (inclusive)
+    SetSpecialization(Specialization),              // spend the point pool
+    SaveSpell { id: Option<u8>, design: SpellDesign }, // None = new
+    DeleteSpell { id: u8 },
 }
-enum ServerMessage {
-    Welcome { your_id, tick },   Rejected { reason },
-    Snapshot { tick, players: Vec<PlayerSnapshot>, enemies: Vec<EnemySnapshot>,
-               projectiles: Vec<ProjectileSnapshot>, loot: Vec<LootSnapshot> },
-    PlayerJoined { id, name, class },   PlayerLeft { id },
-    CombatEvent { source, target, ability_id: u8, amount: i32, healing: bool },
-    Announcement { text: String },   // server-wide HUD banner (boss kills)
-    Pong(u32),
-}
+struct InputCommand { seq: u32, move_dir: Vec2 }    // world-space (x, z) direction
 ```
-`Snapshot` is **full** every tick (no deltas); both clients destructure with `..`.
+- **Casting:** an instant spell sends only `ReleaseCast`; a cast-time spell
+  sends `BeginCast` when the cast bar starts and `ReleaseCast` when it
+  completes. `aim` is the world point under the crosshair at release
+  (required). The server enforces the cast time (±0.2 s), cost and cooldown;
+  death or stun cancels a cast.
+- **Spell ids** are per player: the server owns each player's spellbook
+  (starter spells 1–8; designs validated with `spells::resolve`); id 0 is the
+  built-in basic melee (R).
+- The client never sends positions or results — only movement and actions.
 
-## Input
+## Server → client
 ```rust
-struct InputCommand { seq: u32, move_dir: Vec2, yaw: f32, buttons: Buttons,
-                      ability_id: Option<u8>, aim_point: Option<Vec3> }
-struct Buttons(u8); // JUMP=1<<0 DODGE=1<<1 AIM=1<<2 SPRINT=1<<3 MELEE=1<<4
+enum ServerMessage {
+    Welcome { your_id },
+    FullState { version, server_time, state: WorldState },   // on join / too far behind
+    Diff { version, server_time, diff: WorldDiff },           // only when something changed
+    PlayerJoined { id, name, class },  PlayerLeft { id },
+    CombatEvent { source, target, ability_id: u8, amount: i32, healing: bool },
+    Announcement { text: String },     // server-wide HUD banner (boss kills)
+    Spellbook { specialization, spells: Vec<(u8, SpellDesign)> }, // on join + after edits
+    SpellRejected { reason: String },  // an edit failed validation
+}
+WorldState { players: Vec<PlayerSnapshot>, enemies: Vec<EnemySnapshot>,
+             projectiles: Vec<ProjectileSnapshot>, loot: Vec<LootSnapshot> }
+WorldDiff  { players / enemies / projectiles / loot: EntityDiff<T> }
+EntityDiff { upserted: Vec<T> /* spawned or changed, whole */, removed: Vec<u32> }
 ```
-Fyrox client fills it:
-- `move_dir` = **world-space** unit dir with `yaw=0` (server converts by `yaw`, so
-  this makes it reproduce the client's predicted motion exactly).
-- `ability_id` = `Some(spell_id)` for one packet — the client resolves its hotbar
-  slot → the assigned spell id (see `Ability::by_id` / `Ability::ALL`) before
-  sending, so any spell can be cast from any slot and the server never sees the
-  client's hotbar layout. Cast-time spells send it when the cast bar completes,
-  instant ones on keypress. Server validates cooldown (keyed per spell id) + cost.
-- `aim_point` = world point under the crosshair (camera ray raymarched onto terrain).
-- `MELEE` = rising edge; server swings once per transition.
+
+## Replication (versioned diffs)
+- **Server:** actions from all clients are queued and applied at the start of
+  each tick in arrival order, then the sim runs. Each client has a
+  `ClientFeed`: after the tick its last-sent state is compared with the new
+  `World::world_state()`; **only if something changed** its version goes up by
+  one and a `Diff` is sent. The feed keeps the last 128 diffs.
+- **Client:** a `Replica` applies diffs in version order. If it's on 4 and
+  receives 7 it sends `RequestDiffs{5,6}` and applies 5, 6, 7 once they
+  arrive; old/duplicate versions are ignored. If the history no longer has
+  them the server sends a `FullState`.
+- **Keeping diffs quiet:** positions/angles are quantized to 1 cm / 0.01 rad;
+  statuses carry an `expires_at` server time (not a countdown); projectiles
+  carry `origin`, `velocity`, `spawn_time` and never change after spawn
+  (clients compute `position_at(server_time)`). Clients estimate the server
+  clock from the last version's `server_time` + local elapsed time.
+- No area of interest yet: every client sees the whole world (it's small).
 
 ## Snapshots
 ```rust
 PlayerSnapshot { id, position, velocity, yaw, health:{current,max}, class, resource,
                  xp, level, gold, quest:{target,progress,completed,bosses_slain,bosses_total},
-                 last_processed_input, debuffs }
-               // bosses_slain/total = dungeon objective (EnemyKind::BOSSES, 3)
-               // resource = current mana/rage/energy; max = class.resource_max()
-               // debuffs = active status effects (e.g. Burn), for client status icons
-EnemySnapshot  { id, kind:EnemyKind, position, yaw, health, winding_up, debuffs }  // telegraph + status icons
-               // kind: Grunt|Runner|Brute|Dummy|GateWarden|BoneColossus|HollowKing — stats,
-               // scale, colour, name + boss traits (is_boss, slam, enrage_below,
-               // summon_below, aggro/leash range, respawn_time) all live on EnemyKind.
-               // winding_up covers both melee wind-ups and boss slam telegraphs.
-ProjectileSnapshot { id, owner, position, velocity, ability_id }
-LootSnapshot   { id, position, kind:LootKind }  // Coins(u32)|Potion(i32)
+                 statuses: Vec<StatusSnapshot> }
+EnemySnapshot  { id, kind: EnemyKind, position, yaw, health, winding_up, statuses }
+ProjectileSnapshot { id, owner, origin, velocity, spawn_time: f64, power: PowerType }
+LootSnapshot   { id, position, kind: LootKind }   // Coins(u32) | Potion(i32)
+StatusSnapshot { kind: StatusKind, expires_at: f64, stacks: u8, absorb: i32, magnitude: f32 }
 ```
-Clients reconcile each list by id (`HashMap<id, Node>`): new id → spawn, seen →
-move, gone → remove. Players & enemies use separate id spaces. Enemy damage isn't
-a `CombatEvent` (its `target` is a `PlayerId`) — clients diff `health` between
-snapshots for floating numbers.
+Clients reconcile each list by id: new id → spawn, seen → move, gone → remove.
+Enemy damage isn't a `CombatEvent` (its `target` is a `PlayerId`) — clients
+diff enemy `health` for floating numbers.
 
-## Handshake / lifecycle
+## Lifecycle
 ```
-Hello{protocol=7,name,class} ─▶ version ok? no→Rejected · yes→add_player
-                             ◀─ Welcome{your_id,tick}; (others) ◀─ PlayerJoined
-Input(seq++)  ─▶ set_input (abilities/melee resolve immediately)
-              ◀─ Snapshot + 0+ CombatEvent  (every 20 Hz tick)
-Ping(n) ─▶ ◀─ Pong(n)
-Goodbye ─▶ remove_player; (others) ◀─ PlayerLeft
+netcode connect ──▶ (renet connected)
+Hello{name,class} ─▶ add_player
+                  ◀─ Welcome{your_id}, Spellbook, FullState{v1}; (others) ◀─ PlayerJoined
+Input (30 Hz)     ─▶ set_input (applied each tick)
+Begin/ReleaseCast ─▶ queued, applied at the next tick
+                  ◀─ Diff{v+1} whenever this client's view changed, + events
+disconnect / timeout ─▶ remove_player; (others) ◀─ PlayerLeft
 ```
-Re-`Hello` from a known address is idempotent (same id). Update the round-trip
-test on any wire change.
+Clients reconnect automatically (a reconnect is a fresh join with a new id).
+Update the round-trip tests in `common` on any wire change.

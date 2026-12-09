@@ -6,7 +6,7 @@ Two processes + one shared lib:
         common (lib)  ── engine-agnostic: wire types, class/ability model,
           │              terrain height field, static-obstacle collision
    ┌──────┴──────┐
- server ◀─UDP:5555─▶ client (renderer)
+ server ◀─renet/UDP:5555─▶ client (renderer)
  20 Hz sim  snaps+   fyrox-client (new) / bevy (old)
  authoritative inputs  predicts own movement only
 ```
@@ -23,19 +23,22 @@ authoritative). No reconciliation yet beyond an initial + respawn position snap.
 
 ## Tick / data flow
 ```
-client                         server (20 Hz fixed step, accumulator)
-sample input @30Hz ─Input─▶     apply to player
-predict own move                step(): players→enemies→melee/abilities
-                                        →projectiles→loot→deaths(rewards/drops)
-render snapshot   ◀─Snapshot──  broadcast snapshot()
-show hit feedback ◀─CombatEvent─ broadcast drained events
+client                            server (20 Hz fixed step, accumulator)
+movement @30Hz ─Input (unreliable)─▶ set_input
+casts ─Begin/ReleaseCast (reliable)─▶ queued; applied at the start of the tick
+predict own move                   step(): actions→players→enemies→statuses
+                                           →projectiles→loot→deaths(rewards/drops)
+replica.apply  ◀─Diff{version}──── per client, only if its view changed
+show feedback  ◀─CombatEvent──────  broadcast drained events
 ```
-`SERVER_TICK_HZ=20`, `CLIENT_INPUT_HZ=30`, UDP, full snapshots (no deltas).
+`SERVER_TICK_HZ=20`, `CLIENT_INPUT_HZ=30`, renet (netcode.io over UDP),
+versioned per-client diffs — see [protocol.md](protocol.md).
 
 ## File map
 | System | File |
 |---|---|
-| Wire types / encoding / versioning | `common/src/lib.rs` |
+| Wire types / encoding | `common/src/lib.rs` |
+| World state, diffs, per-client versions | `common/src/replication.rs` |
 | Terrain height field | `common/src/terrain.rs` |
 | Static obstacle collision | `common/src/obstacles.rs` |
 | Server transport / tick loop | `server/src/lib.rs` |
