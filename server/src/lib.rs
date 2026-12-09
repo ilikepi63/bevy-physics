@@ -209,6 +209,11 @@ pub fn run_server(socket: UdpSocket, running: Arc<AtomicBool>) -> std::io::Resul
                             send(&mut server, client_id, &reply);
                         }
                     }
+                    ClientMessage::MoveSpell { id, up } => {
+                        if let Some(reply) = sessions.get(&client_id).and_then(|s| world.move_spell(s.player, id, up)) {
+                            send(&mut server, client_id, &reply);
+                        }
+                    }
                     ClientMessage::DeleteSpell { id } => {
                         if let Some(reply) = sessions.get(&client_id).and_then(|s| world.delete_spell(s.player, id)) {
                             send(&mut server, client_id, &reply);

@@ -173,7 +173,7 @@ pub struct Game {
     #[visit(skip)]
     #[reflect(hidden)]
     cam_pitch: f32,
-    /// Desired cursor-capture state (click to capture, Esc to release).
+    /// Desired cursor-capture state (right-click to capture, Esc to release).
     #[visit(skip)]
     #[reflect(hidden)]
     cursor_locked: bool,
@@ -296,14 +296,14 @@ pub struct Game {
     #[visit(skip)]
     #[reflect(hidden)]
     spell_names: HashMap<u8, String>,
-    /// Spell id picked in the spellbook, waiting for the player to click a slot.
-    #[visit(skip)]
-    #[reflect(hidden)]
-    pending_assign: Option<u8>,
     /// Keybind window (toggled with Esc) + its per-slot rebind buttons/labels.
     #[visit(skip)]
     #[reflect(hidden)]
     keybind_win: Handle<UiNode>,
+    /// The keybind menu's footer Close button.
+    #[visit(skip)]
+    #[reflect(hidden)]
+    keybind_close: Handle<UiNode>,
     #[visit(skip)]
     #[reflect(hidden)]
     keybind_open: bool,
@@ -699,8 +699,8 @@ impl Game {
         self.action_bar[i].and_then(|id| self.spell_names.get(&id)).map(String::as_str)
     }
 
-    /// A new spellbook from the server: resolve our spells, fill an empty
-    /// action bar with the first five, and refresh the spell window.
+    /// A new spellbook from the server: resolve our spells, put the first
+    /// five on the action bar, and refresh the spell window.
     fn apply_spellbook(
         &mut self,
         ui: &mut UserInterface,
@@ -712,15 +712,10 @@ impl Game {
             .filter_map(|(id, d)| proto::resolve(d, &spec).ok().map(|s| (*id, s)))
             .collect();
         self.spell_names = book.iter().map(|(id, d)| (*id, d.name.clone())).collect();
-        for slot in self.action_bar.iter_mut() {
-            if slot.is_some_and(|id| !self.spell_names.contains_key(&id)) {
-                *slot = None; // deleted
-            }
-        }
-        if self.action_bar.iter().all(Option::is_none) {
-            for (slot, (id, _)) in self.action_bar.iter_mut().zip(&book) {
-                *slot = Some(*id);
-            }
+        // The action bar is the first five spells in spellbook order.
+        self.action_bar = [None; HOTBAR_SLOTS];
+        for (slot, (id, _)) in self.action_bar.iter_mut().zip(&book) {
+            *slot = Some(*id);
         }
         if let Some(sc) = &mut self.spellcraft {
             sc.set_spellbook(ui, spec, book);
@@ -883,7 +878,12 @@ impl Game {
             .build(&mut ctx);
             binds = binds.with_child(row);
         }
-        let binds_content = StackPanelBuilder::new(binds).build(&mut ctx);
+        let binds_body = StackPanelBuilder::new(binds).build(&mut ctx).transmute();
+        // Sticky Close footer at the bottom (thumb-reachable), no title-bar
+        // buttons — same as the spell window.
+        let (binds_content, keybind_close) =
+            crate::spellcraft_ui::menu_with_footer(&mut ctx, binds_body, None);
+        self.keybind_close = keybind_close;
         self.keybind_win = WindowBuilder::new(
             WidgetBuilder::new()
                 .with_width(220.0)
@@ -892,7 +892,9 @@ impl Game {
                 .with_visibility(false),
         )
         .with_title(WindowTitle::text("Keybindings — click a key to rebind"))
-        .can_close(true)
+        .can_close(false)
+        .can_minimize(false)
+        .can_maximize(false)
         .open(true)
         .with_content(binds_content)
         .build(&mut ctx)
@@ -979,8 +981,6 @@ impl Game {
                 self.spellbook_open = !self.spellbook_open;
                 if self.spellbook_open {
                     self.cursor_locked = false;
-                } else {
-                    self.pending_assign = None;
                 }
                 if let Some(sc) = &self.spellcraft {
                     ui.send(sc.window, WidgetMessage::Visibility(self.spellbook_open));
@@ -2082,14 +2082,14 @@ impl Plugin for Game {
                     screen_size.y * 0.5 - 8.0,
                 )),
             );
-            self.touch.layout(ui);
-            // Menus scale with the screen: big enough to tap on phones (touch),
-            // a little larger on big desktop windows.
+            // Menus and touch buttons scale with the screen: big enough to tap
+            // on phones (touch), a little larger on big desktop windows.
             let ui_scale = if self.touch.enabled {
                 (screen_size.y / 450.0).clamp(1.0, 3.0)
             } else {
                 (screen_size.y / 800.0).clamp(1.0, 1.6)
             };
+            self.touch.layout(ui, ui_scale);
             if let (Some(sc), true) = (&self.spellcraft, self.spellbook_open) {
                 sc.layout(ui, screen_size, ui_scale);
             }
@@ -2348,13 +2348,14 @@ impl Plugin for Game {
     }
 
     fn on_os_event(&mut self, event: &Event<()>, context: PluginContext) -> GameResult {
-        // Left-click captures the cursor for free-look; Escape releases it.
+        // Right-click captures the cursor for free-look (left-click stays free
+        // for the UI / attacking); Escape releases it.
         if let Event::WindowEvent {
             event: WindowEvent::MouseInput { state, button, .. },
             ..
         } = event
         {
-            if *button == MouseButton::Left && *state == ElementState::Pressed {
+            if *button == MouseButton::Right && *state == ElementState::Pressed {
                 self.cursor_locked = true;
             }
         }
@@ -2411,7 +2412,6 @@ impl Plugin for Game {
         if message.data::<WindowMessage>() == Some(&WindowMessage::Close) {
             if self.spellcraft.as_ref().is_some_and(|sc| message.destination() == sc.window) {
                 self.spellbook_open = false;
-                self.pending_assign = None;
             } else if message.destination() == self.keybind_win {
                 self.keybind_open = false;
                 self.rebinding = None;
@@ -2458,31 +2458,40 @@ impl Plugin for Game {
             return Ok(());
         }
 
-        // Spell window: pick a spell for a slot, or send a spellbook edit.
+        // Spell window: send a spellbook edit (reorder, save, delete, ...),
+        // or close it from its footer.
         if let Some(sc) = &mut self.spellcraft {
-            match sc.click(context.user_interfaces.first_mut(), src) {
-                Some(crate::spellcraft_ui::UiAction::PickForSlot(id)) => {
-                    self.pending_assign = Some(id);
-                    return Ok(());
-                }
+            let ui = context.user_interfaces.first_mut();
+            match sc.click(ui, src) {
                 Some(crate::spellcraft_ui::UiAction::Send(msg)) => {
                     if let Some(link) = &self.net {
                         let _ = link.to_net.send(msg);
                     }
                     return Ok(());
                 }
+                Some(crate::spellcraft_ui::UiAction::Close) => {
+                    self.spellbook_open = false;
+                    ui.send(sc.window, WidgetMessage::Visibility(false));
+                    return Ok(());
+                }
                 None => {}
             }
         }
 
-        // Action-bar slot: assign the picked spell if one is pending, else cast.
+        // Keybind menu footer: Close.
+        if src == self.keybind_close {
+            self.keybind_open = false;
+            self.rebinding = None;
+            context
+                .user_interfaces
+                .first_mut()
+                .send(self.keybind_win, WidgetMessage::Visibility(false));
+            return Ok(());
+        }
+
+        // Action-bar slot: cast it.
         if let Some(i) = self.bar_buttons.iter().position(|h| *h == src) {
-            if let Some(id) = self.pending_assign.take() {
-                self.action_bar[i] = Some(id);
-                self.refresh_action_ui(context.user_interfaces.first_mut());
-            } else {
-                self.cast_slot(i);
-            }
+            self.cast_slot(i);
             return Ok(());
         }
 

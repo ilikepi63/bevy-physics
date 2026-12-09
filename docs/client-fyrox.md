@@ -20,7 +20,7 @@ per-frame · `on_os_event` input · `on_ui_message` no-op. Runtime state lives o
   `solid_color_material`, a 1×1 diffuse texture).
 
 ## Input & camera
-Left-click captures + hides cursor (Esc releases); while captured the hidden
+Right-click captures + hides cursor (Esc releases; left-click never captures); while captured the hidden
 cursor is re-centered each frame (X11 has no `Locked` grab) and raw
 `MouseMotion` drives look (`LOOK_SENS=0.005`). Pitch rests **level**
 (`cam_pitch=0`), clamps `-0.6..1.2`. Orbit camera at `CAM_DISTANCE=4.5`,
@@ -82,7 +82,8 @@ props on the floor. Snapshot Y is body centre, so models (rooted at the feet)
 sit at `y − PLAYER_FEET_OFFSET`. World-anchored UI via `Camera::project`.
 
 ## Spell window (`spellcraft_ui.rs`, B)
-Tabs: **Spellbook** (rows: pick → click a slot to assign; Edit; Delete),
+Tabs: **Spellbook** (rows in spellbook order: the top 5 are the action bar,
+^ / v reorder via `MoveSpell`; tap a name for its stats; Edit; Delete),
 **Builder** (kind buttons, up to 3 power types, name box, budget bar, a
 `[-][+]` row per applicable `TuneStat` showing the resolved value, live
 `resolve_preview` summary, Save / Save as new / New spell) and
@@ -90,7 +91,9 @@ Tabs: **Spellbook** (rows: pick → click a slot to assign; Edit; Delete),
 `SaveSpell`/`DeleteSpell`/`SetSpecialization`; the server's `Spellbook` reply
 refreshes everything (`apply_spellbook` resolves our spells and fills an empty
 action bar), `SpellRejected` shows in the window. Hotkeys are ignored while
-the name box has focus. Right-anchored + scrollable (`layout` each frame).
+the name box has focus. Full-screen, scaled by `ui_scale`, scrolling body with
+a sticky footer (Close + status) from `menu_with_footer` — also used by the
+keybind menu; no title-bar buttons.
 Driver: `tab 0|1|2`.
 
 ## Status bars (`status_bar.rs`)

@@ -36,6 +36,8 @@ pub struct ServerPlayer {
     /// The spellbook: spell id → design + its resolved stats (re-resolved when
     /// the specialization changes; `None` = no longer valid, can't be cast).
     pub spells: BTreeMap<u8, (SpellDesign, Option<SpellStats>)>,
+    /// Spellbook order (spell ids); the first five are the action bar.
+    pub spell_order: Vec<u8>,
     /// Active cast: spell id + seconds since its `BeginCast`.
     pub casting: Option<(u8, f32)>,
     /// Respawn countdown while dead (0 = alive).
@@ -76,6 +78,7 @@ impl ServerPlayer {
                     (i as u8 + 1, (d, stats))
                 })
                 .collect(),
+            spell_order: (1..=starter_spells().len() as u8).collect(),
             respawn: 0.0,
             statuses: Statuses::default(),
             latest_input: InputCommand::default(),
@@ -120,20 +123,39 @@ impl ServerPlayer {
                 .find(|i| !self.spells.contains_key(i))
                 .ok_or("spellbook is full")?,
         };
+        if !self.spells.contains_key(&id) {
+            self.spell_order.push(id); // new spells go to the end
+        }
         self.spells.insert(id, (design, Some(stats)));
         Ok(id)
     }
 
     pub fn delete_spell(&mut self, id: u8) {
         self.spells.remove(&id);
+        self.spell_order.retain(|&s| s != id);
         self.cooldowns.remove(&id);
     }
 
-    /// The spellbook message for this player's client.
+    /// Swap a spell with its neighbour above (`up`) or below.
+    pub fn move_spell(&mut self, id: u8, up: bool) {
+        let Some(i) = self.spell_order.iter().position(|&s| s == id) else {
+            return;
+        };
+        let j = if up { i.checked_sub(1) } else { Some(i + 1).filter(|&j| j < self.spell_order.len()) };
+        if let Some(j) = j {
+            self.spell_order.swap(i, j);
+        }
+    }
+
+    /// The spellbook message for this player's client (in spellbook order).
     pub fn spellbook(&self) -> ServerMessage {
         ServerMessage::Spellbook {
             specialization: self.specialization,
-            spells: self.spells.iter().map(|(&id, (d, _))| (id, d.clone())).collect(),
+            spells: self
+                .spell_order
+                .iter()
+                .filter_map(|id| self.spells.get(id).map(|(d, _)| (*id, d.clone())))
+                .collect(),
         }
     }
 

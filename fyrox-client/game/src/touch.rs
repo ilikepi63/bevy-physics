@@ -21,7 +21,7 @@ use fyrox::{
         border::BorderBuilder,
         brush::Brush,
         button::{Button, ButtonBuilder},
-        text::TextBuilder,
+        text::{TextBuilder, TextMessage},
         widget::{WidgetBuilder, WidgetMessage},
         window::Window,
         BuildContext, HorizontalAlignment, UiNode, UserInterface, VerticalAlignment,
@@ -34,10 +34,16 @@ const STICK_RADIUS: f32 = 90.0;
 const DEADZONE: f32 = 0.15;
 /// Camera radians per pixel of right-side drag.
 pub const LOOK_SENS: f32 = 0.006;
-/// Side length of the square action buttons (px).
-const BUTTON: f32 = 180.0;
-/// Gap between grid cells (px).
-const GAP: f32 = 12.0;
+/// Side length of the square action buttons, in logical px — multiplied by
+/// the UI scale (`layout`), so they take the same share of any screen
+/// (75 × 2.4 = 180 px on a 1080 px-tall phone).
+const BUTTON: f32 = 75.0;
+/// Gap between grid cells (logical px).
+const GAP: f32 = 5.0;
+/// Distance from the screen edge (logical px).
+const MARGIN: f32 = 10.0;
+/// Button label size (logical px).
+const FONT: f32 = 14.0;
 /// Number of hotbar slots mirrored into the grid.
 pub const SLOTS: usize = 5;
 
@@ -70,6 +76,8 @@ pub struct TouchControls {
     base: Handle<UiNode>,
     knob: Handle<UiNode>,
     buttons: Vec<(Handle<UiNode>, TouchButton)>,
+    /// Every button's label (for scaling the font).
+    labels: Vec<Handle<UiNode>>,
     /// Text of each slot button, kept in sync with the hotbar labels.
     pub slot_labels: [Handle<UiNode>; SLOTS],
 }
@@ -112,6 +120,7 @@ impl TouchControls {
             if let TouchButton::Slot(i) = kind {
                 self.slot_labels[i] = text.transmute();
             }
+            self.labels.push(text.transmute());
             let btn = ButtonBuilder::new(
                 WidgetBuilder::new()
                     .with_width(if small { BUTTON * 0.8 } else { BUTTON })
@@ -190,19 +199,28 @@ impl TouchControls {
         }
     }
 
-    /// Anchor the action buttons to the screen corners (the UI root is a
-    /// Canvas, so this runs every frame from the live screen size).
-    pub fn layout(&self, ui: &mut UserInterface) {
+    /// Size the action buttons by the UI `scale` and anchor them to the
+    /// screen corners (the UI root is a Canvas, so this runs every frame from
+    /// the live screen size).
+    pub fn layout(&self, ui: &mut UserInterface, scale: f32) {
         if !self.enabled {
             return;
         }
         let s = ui.screen_size();
-        let m = 24.0;
+        let (button, gap, m) = (BUTTON * scale, GAP * scale, MARGIN * scale);
+        for (h, kind) in &self.buttons {
+            let small = *kind == TouchButton::Menu;
+            ui.send(*h, WidgetMessage::Width(if small { button * 0.8 } else { button }));
+            ui.send(*h, WidgetMessage::Height(if small { button * 0.45 } else { button }));
+        }
+        for &label in &self.labels {
+            ui.send(label, TextMessage::FontSize((FONT * scale).into()));
+        }
         // Grid cell (col 0..2, row 0..4) anchored to the bottom-right corner.
         let cell = |col: f32, row: f32| {
             Vector2::new(
-                s.x - m - (2.0 - col) * (BUTTON + GAP) + GAP,
-                s.y - m - (4.0 - row) * (BUTTON + GAP) + GAP,
+                s.x - m - (2.0 - col) * (button + gap) + gap,
+                s.y - m - (4.0 - row) * (button + gap) + gap,
             )
         };
         for (h, kind) in &self.buttons {
@@ -212,7 +230,7 @@ impl TouchControls {
                 TouchButton::Spells => cell(1.0, 2.0),
                 TouchButton::Attack => cell(0.0, 3.0),
                 TouchButton::Jump => cell(1.0, 3.0),
-                TouchButton::Menu => Vector2::new(s.x - BUTTON * 0.8 - m, m + 40.0),
+                TouchButton::Menu => Vector2::new(s.x - button * 0.8 - m, m + 16.0 * scale),
             };
             ui.send(*h, WidgetMessage::DesiredPosition(p));
         }

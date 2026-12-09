@@ -30,6 +30,7 @@ enum ClientMessage {
     SetSpecialization(Specialization),              // spend the point pool
     SaveSpell { id: Option<u8>, design: SpellDesign }, // None = new
     DeleteSpell { id: u8 },
+    MoveSpell { id: u8, up: bool },                 // reorder; top 5 = action bar
 }
 struct InputCommand { seq: u32, move_dir: Vec2 }    // world-space (x, z) direction
 ```

@@ -455,6 +455,12 @@ impl World {
         Some(p.spellbook())
     }
 
+    pub fn move_spell(&mut self, id: PlayerId, spell_id: u8, up: bool) -> Option<ServerMessage> {
+        let p = self.players.get_mut(&id)?;
+        p.move_spell(spell_id, up);
+        Some(p.spellbook())
+    }
+
     pub fn spellbook(&self, id: PlayerId) -> Option<ServerMessage> {
         self.players.get(&id).map(|p| p.spellbook())
     }
@@ -1384,6 +1390,24 @@ mod tests {
         assert!(world.player(1).unwrap().spell(CLEAVE).is_some());
         let too_many = Specialization { points: [10, 1, 0, 0, 0, 0] };
         assert!(matches!(world.set_specialization(1, too_many), Some(ServerMessage::SpellRejected { .. })));
+    }
+
+    #[test]
+    fn spells_reorder_and_new_ones_go_last() {
+        let (mut world, _) = arena(Class::Mage);
+        let order = |w: &World| match w.spellbook(1) {
+            Some(ServerMessage::Spellbook { spells, .. }) => spells.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        assert_eq!(&order(&world)[..3], &[1, 2, 3]);
+        world.move_spell(1, 3, true); // up: swaps with 2
+        assert_eq!(&order(&world)[..3], &[1, 3, 2]);
+        world.move_spell(1, 1, true); // already first: no-op
+        assert_eq!(order(&world)[0], 1);
+        world.save_spell(1, None, SpellDesign::new(SpellKind::Cone, &[PowerType::Fire]));
+        assert_eq!(*order(&world).last().unwrap(), 9, "new spell appended");
+        world.delete_spell(1, 3);
+        assert!(!order(&world).contains(&3));
     }
 
     #[test]

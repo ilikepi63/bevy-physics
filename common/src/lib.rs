@@ -660,6 +660,9 @@ pub enum ClientMessage {
     SaveSpell { id: Option<u8>, design: SpellDesign },
     /// Remove a spell from the spellbook. (Reliable.)
     DeleteSpell { id: u8 },
+    /// Move a spell one place up or down the spellbook. The first five
+    /// spells are the action bar. (Reliable.)
+    MoveSpell { id: u8, up: bool },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -693,9 +696,9 @@ pub enum ServerMessage {
     },
     /// A server-wide notice for the HUD banner (e.g. a boss kill).
     Announcement { text: String },
-    /// The player's specialization and spells (on join and after any change).
-    /// Ids are what `BeginCast`/`ReleaseCast` use; `MELEE_SPELL_ID` is the
-    /// built-in swing.
+    /// The player's specialization and spells, in spellbook order (on join
+    /// and after any change). The first five are the action bar. Ids are what
+    /// `BeginCast`/`ReleaseCast` use; `MELEE_SPELL_ID` is the built-in swing.
     Spellbook {
         specialization: Specialization,
         spells: Vec<(u8, SpellDesign)>,
@@ -796,6 +799,7 @@ mod tests {
             ClientMessage::BeginCast { spell_id: 4 },
             ClientMessage::ReleaseCast { spell_id: 4, aim: Vec3::new(1.0, 2.0, 3.0) },
             ClientMessage::RequestDiffs { from: 5, to: 6 },
+            ClientMessage::MoveSpell { id: 3, up: true },
         ] {
             let back: ClientMessage = decode(&encode(&msg)).unwrap();
             assert_eq!(msg, back);
